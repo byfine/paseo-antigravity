@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { delimiter } from "node:path";
 import type { ProviderCatalogOptions, ProviderLaunch } from "@getpaseo/plugin/server/provider";
-import { getCatalogCacheKey } from "../server/catalog-cache-key.ts";
+import { computeCatalogCacheKey, getCatalogCacheKey } from "../server/catalog-cache-key.ts";
 import { provider } from "../server/provider.ts";
 
 const launch: ProviderLaunch = {
   command: "/opt/bin/agy",
   args: ["acp", "--disable-telemetry"],
-  env: { HOME: "/home/fixture", PATH: "/usr/bin:/bin" },
+  env: { HOME: "/home/fixture", PATH: `/usr/bin${delimiter}/bin` },
 };
 const key = (overrides: Partial<ProviderLaunch> = {}) =>
   getCatalogCacheKey({ scope: "global", launch: { ...launch, ...overrides } });
@@ -132,3 +132,47 @@ for (const name of ["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"])
     assert.match((await key({ env }))!, /^v1:[a-f0-9]{64}$/);
   });
 }
+
+test("Windows agy.exe launches share catalog identity and validate env case-insensitively", () => {
+  const winLaunch: ProviderLaunch = {
+    command: "C:\\Users\\fixture\\AppData\\Local\\agy\\bin\\agy.exe",
+    args: ["acp", "--disable-telemetry"],
+    env: {
+      USERPROFILE: "C:\\Users\\fixture",
+      APPDATA: "C:\\Users\\fixture\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\fixture\\AppData\\Local",
+      ANTIGRAVITY_APP_DATA_DIR: "C:/Users/fixture/.gemini/antigravity-cli",
+      Path: "C:\\Windows\\System32;C:\\Users\\fixture\\AppData\\Local\\agy\\bin",
+    },
+  };
+  const winKey = (overrides: Partial<ProviderLaunch> = {}) =>
+    computeCatalogCacheKey({ ...winLaunch, ...overrides }, "win32");
+
+  const expected = winKey();
+  assert.match(expected!, /^v1:[a-f0-9]{64}$/);
+  assert.match(winKey({ command: "C:\\Tools\\AGY.EXE" })!, /^v1:[a-f0-9]{64}$/);
+  assert.match(winKey({ command: "\\\\server\\share\\agy.exe" })!, /^v1:[a-f0-9]{64}$/);
+  assert.equal(computeCatalogCacheKey(winLaunch, "linux"), undefined);
+
+  for (const command of [
+    "agy.exe",
+    ".\\agy.exe",
+    "C:agy.exe",
+    "C:\\Tools\\agy.cmd",
+    "C:\\Tools\\agy.bat",
+    "C:\\Tools\\agy-wrapper.exe",
+  ])
+    assert.equal(winKey({ command }), undefined, command);
+
+  for (const badEnv of [
+    { ...winLaunch.env, Path: "C:\\Windows\\System32;relative" },
+    { ...winLaunch.env, Path: "C:\\Windows\\System32;" },
+    { ...winLaunch.env, Path: "C:\\Windows\\System32;;C:\\Tools" },
+    { ...winLaunch.env, path: "C:relative" },
+    { ...winLaunch.env, AppData: "relative\\appdata" },
+    { ...winLaunch.env, LocalAppData: ".\\local" },
+    { ...winLaunch.env, UserProfile: "C:Users\\fixture" },
+    { ...winLaunch.env, antigravity_app_data_dir: "./data" },
+  ])
+    assert.equal(winKey({ env: badEnv }), undefined, JSON.stringify(badEnv));
+});
