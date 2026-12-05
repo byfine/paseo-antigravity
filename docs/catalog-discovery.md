@@ -20,7 +20,7 @@ Scope, workspace directory and `force` are deliberately not part of this shared 
 
 Sharing is deliberately limited to this launch shape:
 
-- Absolute executable path with basename `agy`.
+- Absolute executable path with basename `agy` (or `agy.exe`, case-insensitively, on Windows).
 - First argument `acp`.
 - Remaining arguments are bare `--disable-telemetry`, `--disable_telemetry`, `--stdio`, `--sandbox` or `--dangerously-skip-permissions` switches, or there are no remaining arguments.
 
