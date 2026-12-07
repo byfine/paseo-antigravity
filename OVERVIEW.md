@@ -59,7 +59,7 @@ An opt-in workaround, off by default, for `agy acp` loading every session-inject
 
 Internal continuation `session.prompt_result` receipts are consumed after replacement cleanup and turn binding; the SDK's visible timeline and `session.turn` events remain intact. Host-originated receipts are still forwarded.
 
-A completed launcher is not a completed background job. Ordinary non-daemon background commands, `invoke_subagent` and one-shot schedules protect their current turn; after native `end_turn` and normal SDK completion without cancellation/replacement, the next user turn clears those scopes. Live `IsDaemon === true` or nonempty cron schedules keep transport-scoped protection until an explicit same-call numeric exit/terminal update or transport closure. History replay never creates these guards, so old jobs cannot permanently disable fresh-turn recovery. Abnormal endings do not clear pending turn scopes. Field evidence from `agy 1.5.18` shows ordinary background commands can complete by independent system callback without a same-call numeric exit update. Unreported background work and completely silent long thinking cannot be reliably distinguished from stalls. Anti-duplication instructions are not an exactly-once guarantee. The roughly 120-second quiet diagnostic remains separate and diagnostic-only. Real host/UI validation of the recovery flow remains pending.
+A completed launcher is not a completed background job. Ordinary non-daemon background commands, `invoke_subagent` and one-shot schedules protect their current turn; after native `end_turn` and normal SDK completion without cancellation/replacement—or after a clean user Stop (`cancelled` with no lingering prompts, foreground tools, approvals or cancel timers)—the next user turn clears those scopes. Live `IsDaemon === true` or nonempty cron schedules keep transport-scoped protection until an explicit same-call numeric exit/terminal update or transport closure. History replay never creates these guards, so old jobs cannot permanently disable fresh-turn recovery. Other abnormal endings do not clear pending turn scopes. Field evidence from `agy 1.5.18` shows ordinary background commands can complete by independent system callback without a same-call numeric exit update. Unreported background work and completely silent long thinking cannot be reliably distinguished from stalls. Anti-duplication instructions are not an exactly-once guarantee. The roughly 120-second quiet diagnostic remains separate and diagnostic-only. Real host/UI validation of the recovery flow remains pending.
 
 ## Setup and requirements
 
@@ -75,6 +75,34 @@ Full access is an SDK auto-approval mode backed by native default, not native Au
 Host/UI dismissal after a restored-approval Stop timeout remains unverified.
 
 Plan-quota reporting is restored in `v0.7.0` following Google's December 1, 2026 Antigravity Terms of Service update explicitly permitting unmodified official CLI headless mode (`agy -p /usage --output-format json`). It appears in Host → Usage → Plan usage by default on a clean install (cached for 5 minutes by Paseo, bounded 18-second timeout with POSIX process-group `SIGTERM` → `SIGKILL` cleanup, zero saved conversations created; API key sign-ins degrade to `no_quota`) and can be toggled in plugin settings (`usage-quota`). Disabling cancels in-flight queries, stops new CLI calls, and omits the source from subsequent discovery (previously cached Paseo reports may persist until refreshed or the 5-minute TTL expires; re-enabling advances the input generation to bypass disabled-state cache entries). Corrupt or unreadable `usage-quota` settings fail closed and never execute `agy -p /usage`. Custom ACP `--app-data-dir` / `--gemini-dir` / `--cli_dir_name` configurations fail safely rather than querying the default account.
+
+## Optional custom provider
+
+The plugin also registers `better-paseo-antigravity-custom`, hidden unless that ID is configured under `agents.providers` in `~/.paseo/config.json`. It keeps the default `better-paseo-antigravity` provider unchanged while offering a second entry for a custom CLI wrapper, shared-brain ACP proxy, or secondary account/profile.
+
+Merge an entry like this into your existing configuration (use your own absolute paths):
+
+```json
+{
+  "agents": {
+    "providers": {
+      "better-paseo-antigravity-custom": {
+        "label": "Antigravity · Shared brain",
+        "command": ["/absolute/path/to/agy-wrapper", "acp", "--disable-telemetry"],
+        "env": {
+          "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
+        }
+      }
+    }
+  }
+}
+```
+
+Do not add `extends: "acp"`: this is an override of the plugin's registered provider, not a separate generic ACP provider. `label` changes its display name; `command` replaces the entire launch command; `env` supplies wrapper/profile configuration. Run `paseo reload` after editing; changes apply to future launches. Remove this entry and reload to hide it again.
+
+Both entries use exactly the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A second provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+
+The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Global usage discovery still uses the main provider; session usage supports both providers and retains account deduplication, the shared off switch, and the custom ACP data-directory guard. Wrappers that cannot serve usage can use the shared Plan quota usage toggle to disable queries for both entries.
 
 ## Privacy and boundaries
 

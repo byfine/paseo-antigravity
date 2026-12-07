@@ -1,5 +1,16 @@
 # Better Paseo Antigravity validation
 
+## 0.10.0 release: optional custom provider clone and recovery/watch fixes
+
+### Maintainer release verification (2026-12-07)
+
+- Changes since `v0.9.0`:
+  - `a86bc21`: added optional configurable custom provider clone (`better-paseo-antigravity-custom`, hidden unless configured under `agents.providers`).
+  - `ceb4855`: removed the zero-progress circuit breaker before the configured retry limit in SSE stall recovery.
+  - `a21038d`: released turn-scoped background guards on subsequent user turns after clean user Stop cancellation, updated unnamed tool guards once `run_command` arrives, added background-task counts and `recoveryBlockedBy` quiet diagnostics, and silently settled `disposed` stops.
+- macOS acceptance: `pnpm typecheck` passed; `pnpm test` (SDK `0.17.3`): 688 passed / 10 Windows-only skipped / 0 failed / 0 cancelled; `pnpm test:current` (SDK `0.18.2`): 713 passed / 10 Windows-only skipped / 0 failed / 0 cancelled.
+- Release metadata and bilingual listing text (`package.json`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`) were synchronized for `0.10.0`. No runtime dependency, lockfile, or minimum Paseo version change.
+
 ## 0.9.0 release: opt-in Paseo MCP lazy proxy (issue #7, PR #8)
 
 ### Maintainer release verification (2026-12-04)

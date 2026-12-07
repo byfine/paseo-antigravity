@@ -2,7 +2,11 @@
 const methods = new Set(["initialize", "session/new", "session/load", "session/prompt",
   "session/cancel", "session/set_mode", "session/set_config_option", "session/close"]);
 let nextTransportId = 0;
-export interface ActivityCounts { openPrompts: number; openTools: number; approvals: number }
+export interface ActivityCounts {
+  openPrompts: number; openTools: number; approvals: number;
+  backgroundTasks?: number; backgroundTurnTasks?: number; backgroundTransportTasks?: number;
+  recoveryBlockedBy?: string[];
+}
 export class Activity {
   private readonly transportId = ++nextTransportId;
   private sequence = 0;
@@ -25,9 +29,9 @@ export class Activity {
     this.stopLog("requested", token);
     return token;
   }
-  settleStop(token: number, phase: "settled" | "rejected" = "settled") {
+  settleStop(token: number, phase: "settled" | "rejected" | "disposed" = "settled") {
     if (!this.stops.has(token)) return;
-    this.stopLog(phase, token);
+    if (phase !== "disposed") this.stopLog(phase, token);
     this.stops.delete(token);
   }
   private stopLog(phase: "requested" | "settled" | "rejected" | "timeout", token: number) {
@@ -85,6 +89,10 @@ export class Activity {
         lastWriteCompletedAgeMs: age(l.lastWrite),
         pendingWrite: this.pending?.method ?? null, pendingWriteAgeMs: age(this.pending?.at),
         openPrompts: counts.openPrompts, openTools: counts.openTools, approvals: counts.approvals,
+        backgroundTasks: counts.backgroundTasks ?? 0,
+        backgroundTurnTasks: counts.backgroundTurnTasks ?? 0,
+        backgroundTransportTasks: counts.backgroundTransportTasks ?? 0,
+        recoveryBlockedBy: counts.recoveryBlockedBy ?? [],
         promptResponses: l.responses, textEvents: l.text, thoughtEvents: l.thought,
         toolEvents: l.tool, approvalEvents: l.approval, compactionEvents: l.compaction,
       }));

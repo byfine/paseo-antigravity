@@ -17,6 +17,7 @@ export const defaults: Limits = {
   cancel: 5_000,
   stall: 300_000,
 };
+export type StopSource = "user" | "recovery";
 type Id = string | number;
 // Scalar metadata only; completed/failed count foreground tools, results includes detached tools.
 interface Turn {
@@ -28,6 +29,9 @@ interface Turn {
   errorCode?: number;
   canceled: boolean;
   stopTokens: Set<number>;
+  userStopTokens: Set<number>;
+  userStopped: boolean;
+  wireCanceled: boolean;
   replaced: boolean;
   text: boolean;
   trailingText: boolean;
@@ -42,7 +46,9 @@ interface StopDelivery {
 }
 interface PendingStop {
   delivery: StopDelivery;
+  source: StopSource;
   acknowledged: boolean;
+  failed: boolean;
 }
 interface Call {
   method: string;
@@ -133,15 +139,31 @@ export class Watch {
     if (!t || t.turnId !== turnId) return { resumed: false, progress: false };
     return { resumed: t.resumed, progress: t.text || t.results > 0 };
   }
+  /** Closed, content-free reasons shared by the gate and quiet diagnostics. */
+  private recoveryBlockReasons(): string[] {
+    const reasons: string[] = [], t = this.turn, c = this.counts();
+    if (!this.stallEnabled()) reasons.push("stall_disabled");
+    if (!t) reasons.push("no_turn");
+    else if (!t.nativeSessionId) reasons.push("no_native_session");
+    // A response can mean deferred/steered work; interrupt may retire its runtime.
+    if (t?.responseAt !== undefined) reasons.push("turn_responded");
+    if (t?.canceled) reasons.push("turn_canceled");
+    if (t?.stopTokens.size) reasons.push("turn_stop_pending");
+    if (this.recoveryDisabled) reasons.push("recovery_disabled");
+    if (c.openPrompts !== 1) reasons.push("open_prompts");
+    if (c.openTools) reasons.push("open_tools");
+    if (c.approvals) reasons.push("approvals");
+    if (this.stops.size) reasons.push("pending_stop");
+    const sessions = [...this.sessions.values()];
+    if (sessions.some(s => s.replay)) reasons.push("replay");
+    if (sessions.some(s => s.background.counts().turn)) reasons.push("background_turn");
+    if (sessions.some(s => s.background.counts().transport)) reasons.push("background_transport");
+    if (sessions.some(s => s.cancelPrompts.size || s.cancelTools.size || s.cancelApprovals.size))
+      reasons.push("pending_cancel");
+    return reasons;
+  }
   private recoveryEligible() {
-    if (!this.stallEnabled()) return false;
-    const t = this.turn;
-    // Any response in this SDK turn may mean deferred/steered work. Its interrupt
-    // retires the runtime rather than just ending a wire prompt; never recover it.
-    if (!t?.nativeSessionId || t.responseAt !== undefined || t.canceled ||
-        t.stopTokens.size || this.recoveryDisabled) return false;
-    const c = this.counts();
-    return c.openPrompts === 1 && c.openTools === 0 && c.approvals === 0 && this.safeWorkState();
+    return this.recoveryBlockReasons().length === 0;
   }
   private reconcileRecovery(now: number) {
     if (!this.recoveryEligible()) this.quietSince = undefined;
@@ -155,7 +177,7 @@ export class Watch {
   clearStallReported(turnId: string) {
     if (this.turn?.turnId === turnId) this.stallReported = false;
   }
-  requestStop(now = Date.now()): number | undefined {
+  requestStop(now = Date.now(), source: StopSource = "user"): number | undefined {
     const c = this.counts();
     const approvals = [...this.sessions.values()].some(s => s.approvals.size);
     if (!this.turn && !c.openPrompts && !c.openTools && !approvals && !this.activity.hasPendingWrite) return;
@@ -164,15 +186,19 @@ export class Watch {
     // delivery only while a Stop for this exact turn is still outstanding.
     const delivery = [...this.stops.values()].find(s => s.delivery.owner === this.turn)?.delivery ??
       {owner: this.turn, written: false};
-    this.stops.set(token, {delivery, acknowledged: false});
+    this.stops.set(token, {delivery, source, acknowledged: false, failed: false});
     this.turn?.stopTokens.add(token);
+    if (source === "user") this.turn?.userStopTokens.add(token);
     return token;
   }
   /** SDK completion alone is not proof that its queued cancel reached the pipe. */
-  acknowledgeStop(token: number) {
+  acknowledgeStop(token: number, succeeded = true) {
     const stop = this.stops.get(token);
     if (!stop) return;
     stop.acknowledged = true;
+    stop.failed ||= !succeeded;
+    // A failed request still waits for delivery, but is no longer user-stop evidence.
+    if (stop.failed) stop.delivery.owner?.userStopTokens.delete(token);
     if (stop.delivery.written) this.settleStop(token);
   }
   /** Credit only turns whose prompt preceded this cancel in the local wire queue. */
@@ -191,41 +217,53 @@ export class Watch {
     };
   }
   /** Rejection or disposal may release a guard without a successful cancel write. */
-  settleStop(token: number, rejected = false) {
-    const owner = this.stops.get(token)?.delivery.owner;
+  settleStop(token: number, rejected: boolean | "settled" | "rejected" | "disposed" = false) {
+    const phase = typeof rejected === "boolean" ? (rejected ? "rejected" : "settled") : rejected;
+    const stop = this.stops.get(token), owner = stop?.delivery.owner;
     if (owner) {
       owner.stopTokens.delete(token);
-      // Acceptance remains an intent to stop even after its delivery settles.
+      owner.userStopTokens.delete(token);
       // Rejection rolls back only this token, on the captured original turn.
-      if (!rejected) owner.canceled = true;
+      if (phase !== "rejected") owner.canceled = true;
+      if (phase === "settled" && !stop.failed && stop.source === "user") owner.userStopped = true;
     }
     this.stops.delete(token);
-    this.activity.settleStop(token, rejected ? "rejected" : "settled");
+    this.activity.settleStop(token, phase);
   }
   dispose() {
     // Preserve turn diagnostics until the SDK's late terminal events arrive.
-    this.stops.clear();
+    for (const token of this.stops.keys()) this.settleStop(token, "disposed");
     this.activity.clear();
   }
-  endTurn(turnId: string, completed = true) {
+  endTurn(turnId: string, outcome: boolean | "completed" | "canceled" | "failed" = true) {
     if (this.turn?.turnId !== turnId) return;
-    const t = this.turn;
-    if (completed && t.nativeSessionId && t.stopReason === "end_turn" &&
+    const normalized = typeof outcome === "boolean" ? (outcome ? "completed" : "failed") : outcome;
+    const t = this.turn, s = t.nativeSessionId ? this.sessions.get(t.nativeSessionId) : undefined;
+    if (normalized === "completed" && t.nativeSessionId && t.stopReason === "end_turn" &&
         t.errorCode === undefined && !t.canceled && !t.stopTokens.size && !t.replaced)
-      this.sessions.get(t.nativeSessionId)?.background.endTurn(turnId);
+      s?.background.endTurn(turnId);
+    // User cancellation only marks this generation for release on NEW user work.
+    // Pending user tokens cover SDK turn-end arriving before request completion.
+    if (normalized === "canceled" && s && t.stopReason === "cancelled" &&
+        t.errorCode === undefined && !t.replaced && t.wireCanceled &&
+        (t.userStopped || t.userStopTokens.size > 0) &&
+        !s.prompts.size && !s.approvals.size && !s.cancelPrompts.size &&
+        !s.cancelTools.size && !s.cancelApprovals.size && [...s.tools.values()].every(tool => tool.detached))
+      s.background.endTurn(turnId);
     this.turn = undefined;
     this.quietSince = undefined;
     this.activity.end();
   }
   startTurn(turnId: string, now = Date.now()) {
-    // Only scopes marked by a normal SDK+wire ending are released. Automatic
-    // continuation follows cancellation, so cannot discharge its canceled scope.
+    // Release only scopes marked by normal completion or clean USER cancellation.
+    // Automatic cancellation alone cannot discharge its canceled scope.
     for (const s of this.sessions.values()) s.background.startTurn(turnId);
     this.activity.start(turnId, now);
     this.recoveryDisabled = false;
     this.quietSince = undefined;
     this.stallReported = false;
-    this.turn = { turnId, startedAt: now, canceled: false, stopTokens: new Set(), replaced: false,
+    this.turn = { turnId, startedAt: now, canceled: false, stopTokens: new Set(),
+      userStopTokens: new Set(), userStopped: false, wireCanceled: false, replaced: false,
       text: false, trailingText: false, resumed: false, results: 0, completed: 0, failed: 0 };
   }
   private session(id: string): Session {
@@ -304,7 +342,10 @@ export class Watch {
         }
       }
       if (m.method === "session/cancel" && sid) {
-        if (this.turn?.nativeSessionId === sid) this.turn.canceled = true;
+        if (this.turn?.nativeSessionId === sid) {
+          this.turn.canceled = true;
+          this.turn.wireCanceled = true;
+        }
         const s = this.session(sid);
         // Snapshot only the targets that exist now. Repeated Stop keeps each old
         // target's first deadline; newly targeted work receives its own deadline.
@@ -466,7 +507,16 @@ export class Watch {
             "Antigravity did not finish the cancel request in time; closed this session process without resending the message.",
         };
     }
-    const failure = this.activity.check(now, this.limits.cancel, this.counts());
+    let backgroundTurnTasks = 0, backgroundTransportTasks = 0;
+    for (const s of this.sessions.values()) {
+      const counts = s.background.counts();
+      backgroundTurnTasks += counts.turn;
+      backgroundTransportTasks += counts.transport;
+    }
+    const failure = this.activity.check(now, this.limits.cancel, {
+      ...this.counts(), backgroundTasks: backgroundTurnTasks + backgroundTransportTasks,
+      backgroundTurnTasks, backgroundTransportTasks, recoveryBlockedBy: this.recoveryBlockReasons(),
+    });
     if (failure) return {failure};
     this.reconcileRecovery(now);
     const since = this.quietSince;

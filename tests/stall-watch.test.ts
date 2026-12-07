@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
-import { Watch, defaults } from "../server/watch.ts";
+import { Watch, defaults, turnMetadata } from "../server/watch.ts";
+import { BackgroundTasks } from "../server/background-tasks.ts";
 import { createTransport } from "../server/transport.ts";
 
 function harness(stall = 150) {
@@ -243,4 +244,199 @@ test("retired tool tracking retains >2048 prior tool IDs without eviction", () =
   w.startTurn("c1", 2060); prompt(2060, 2);
   tool({name: "run_command", status: "completed", rawOutput: {exit_code: 0}}, 2061, "old-tool-0");
   assert.deepEqual(w.turnProgress("c1"), {resumed: false, progress: false});
+});
+
+const turnJobs = [
+  {name: "invoke_subagent"},
+  {name: "schedule", rawInput: {}},
+  {name: "run_command", rawOutput: "task id: PRIVATE_JOB"},
+];
+for (const job of turnJobs)
+for (const order of ["ack-first", "end-first", "write-last"] as const)
+  test(`clean user Stop releases only on next turn: ${job.name}, ${order}`, t => {
+    t.mock.method(console, "log", () => {});
+    const {w, frame, prompt, tool} = harness(300_000);
+    tool({...job, status: "completed"}, 1);
+    const owner = w.turn!;
+    const token = w.requestStop(2)!;
+    const written = w.beginCancelWrite("s");
+    frame("out", {method: "session/cancel", params: {sessionId: "s"}}, 3);
+    if (order !== "write-last") written();
+    if (order === "ack-first") w.acknowledgeStop(token);
+    frame("in", {id: 1, result: {stopReason: "cancelled"}}, 4);
+    w.endTurn("turn", "canceled");
+    assert.equal(w.canContinue(), false, "never auto-continue the canceled background turn");
+    // Inter-boundary echoes must preserve the release mark and original owner.
+    tool({...job, status: "completed"}, 5);
+    if (order === "end-first") w.acknowledgeStop(token);
+    assert.equal(w.canContinue(), false);
+    w.startTurn("next", 10); prompt(10, 2);
+    if (order === "write-last") { w.acknowledgeStop(token); written(); }
+    assert.equal(owner.userStopped, true);
+    assert.equal(owner.userStopTokens.size, 0);
+    assert.equal(w.turn!.userStopped, false, "late settlement belongs to original turn");
+    assert.equal(w.turn!.canceled, false);
+    tool({...job, status: "completed"}, 11);
+    // A pending delivery at startTurn postpones eligibility until the next observation.
+    const deadline = order === "write-last" ? 300_011 : 300_010;
+    assert.deepEqual(w.check(deadline - 1), {});
+    assert.deepEqual(w.check(deadline), {stall: "next"});
+    assert.ok(!/userStop|wireCanceled/.test(JSON.stringify(turnMetadata(owner))));
+  });
+
+for (const reason of ["recovery", "bare-wire", "no-wire", "wrong-session", "rejected", "failed-stop", "failed-before-write",
+  "disposed", "dispose", "error-code", "wrong-reason", "replaced", "failed-turn", "completed-turn", "no-native", "unknown-session",
+  "foreground", "prompt", "approval", "cancel-tool", "cancel-approval", "cancel-prompt"] as const)
+  test(`unsafe user cancellation never releases turn guard: ${reason}`, t => {
+    t.mock.method(console, "log", () => {});
+    const {w, frame, prompt, tool} = harness(300_000);
+    tool({name: "invoke_subagent", status: "completed"}, 1);
+    const owner = w.turn!;
+    const token = reason === "bare-wire" ? undefined : w.requestStop(2, reason === "recovery" ? "recovery" : "user")!;
+    if (reason === "cancel-tool") tool({name: "read_file", status: "in_progress"}, 2, "foreground");
+    if (reason === "cancel-approval") frame("in", {id: "approval", method: "session/request_permission", params: {sessionId: "s"}}, 2);
+    const written = w.beginCancelWrite("s");
+    if (reason !== "no-wire") frame("out", {method: "session/cancel", params: {sessionId: reason === "wrong-session" ? "other" : "s"}}, 3);
+    if (reason !== "failed-before-write") written();
+    if (token !== undefined) {
+      if (reason === "rejected") w.settleStop(token, true);
+      else if (reason === "disposed") w.settleStop(token, "disposed");
+      else if (reason === "dispose") w.dispose();
+      else w.acknowledgeStop(token, reason !== "failed-stop" && reason !== "failed-before-write");
+    }
+    if (reason === "foreground") tool({name: "read_file", status: "in_progress"}, 4, "foreground");
+    if (reason === "approval") frame("in", {id: "approval", method: "session/request_permission", params: {sessionId: "s"}}, 4);
+    if (reason === "prompt") prompt(4, 3);
+    if (reason !== "cancel-prompt") frame("in", {id: 1,
+      result: {stopReason: reason === "wrong-reason" ? "end_turn" : "cancelled"},
+      ...(reason === "error-code" ? {error: {code: -32001, message: "PRIVATE_ERROR"}} : {})}, 5);
+    if (reason === "replaced") owner.replaced = true;
+    if (reason === "no-native") owner.nativeSessionId = undefined;
+    if (reason === "unknown-session") owner.nativeSessionId = "missing";
+    w.endTurn("turn", reason === "failed-turn" ? "failed" : reason === "completed-turn" ? "completed" : "canceled");
+    assert.equal(w.canContinue(), false);
+    // Clean every other blocker AFTER endTurn: the background guard alone must remain.
+    if (reason === "failed-before-write") written();
+    if (reason === "cancel-prompt") frame("in", {id: 1, result: {stopReason: "cancelled"}}, 6);
+    if (reason === "prompt") frame("in", {id: 3, result: {stopReason: "cancelled"}}, 6);
+    if (reason === "foreground" || reason === "cancel-tool") w.finishTool("foreground", 6);
+    if (reason === "approval" || reason === "cancel-approval") frame("out", {id: "approval", result: {}}, 6);
+    assert.equal(w.canContinue(), false);
+    w.startTurn("next", 10); prompt(10, 2);
+    assert.deepEqual(w.check(300_010), {}, "guard still blocks even after all foreground cleanup");
+    if (["recovery", "bare-wire", "rejected", "failed-stop", "failed-before-write", "disposed", "dispose"].includes(reason))
+      assert.equal(owner.userStopped, false);
+    assert.equal(owner.userStopTokens.size, 0);
+  });
+
+test("rejected Stop rolls back only its token; shared recovery delivery cannot erase successful user Stop", t => {
+  t.mock.method(console, "log", () => {});
+  const {w, frame, tool, prompt} = harness(300_000);
+  tool({name: "invoke_subagent", status: "completed"}, 1);
+  const user = w.requestStop(2)!, rejected = w.requestStop(2)!, recovery = w.requestStop(2, "recovery")!;
+  w.settleStop(rejected, "rejected");
+  assert.deepEqual([...w.turn!.userStopTokens], [user]);
+  assert.equal(w.turn!.userStopped, false);
+  const written = w.beginCancelWrite("s");
+  frame("out", {method: "session/cancel", params: {sessionId: "s"}}, 3);
+  w.acknowledgeStop(recovery); w.acknowledgeStop(user); written();
+  frame("in", {id: 1, result: {stopReason: "cancelled"}}, 4);
+  w.endTurn("turn", "canceled");
+  assert.equal(w.canContinue(), false);
+  w.startTurn("next", 10); prompt(10, 2);
+  assert.deepEqual(w.check(300_010), {stall: "next"});
+});
+
+test("canceling generation B never releases failed generation A", t => {
+  t.mock.method(console, "log", () => {});
+  const {w, frame, prompt, tool} = harness(300_000);
+  tool({name: "invoke_subagent", status: "completed"}, 1, "A");
+  frame("in", {id: 1, error: {code: -32001, message: "PRIVATE_ERROR"}}, 2);
+  w.endTurn("turn", false);
+  w.startTurn("B", 10); prompt(10, 2);
+  tool({name: "invoke_subagent", status: "completed"}, 11, "B");
+  tool({name: "invoke_subagent", status: "completed"}, 12, "A");
+  const token = w.requestStop(13)!, written = w.beginCancelWrite("s");
+  frame("out", {method: "session/cancel", params: {sessionId: "s"}}, 14);
+  written(); w.acknowledgeStop(token);
+  frame("in", {id: 2, result: {stopReason: "cancelled"}}, 15);
+  w.endTurn("B", "canceled");
+  assert.equal(w.canContinue(), false);
+  w.startTurn("C", 20); prompt(20, 3);
+  assert.deepEqual(w.check(300_020), {});
+});
+
+for (const persistent of [
+  {name: "run_command", rawInput: {IsDaemon: true}},
+  {name: "schedule", rawInput: {CronExpression: "* * * * *"}},
+]) test(`user Stop keeps persistent ${persistent.name} but releases subagent`, t => {
+  t.mock.method(console, "log", () => {});
+  const {w, frame, prompt, tool} = harness(300_000);
+  tool({name: "invoke_subagent", status: "completed"}, 1, "subagent");
+  tool({...persistent, status: "in_progress"}, 1, "persistent");
+  const token = w.requestStop(2)!, written = w.beginCancelWrite("s");
+  frame("out", {method: "session/cancel", params: {sessionId: "s"}}, 3);
+  written(); w.acknowledgeStop(token);
+  frame("in", {id: 1, result: {stopReason: "cancelled"}}, 4);
+  w.endTurn("turn", "canceled");
+  tool({name: persistent.name, status: "completed", rawInput: {}}, 5, "persistent");
+  tool({name: "invoke_subagent", status: "completed"}, 5, "subagent");
+  assert.equal(w.canContinue(), false);
+  w.startTurn("next", 10); prompt(10, 2);
+  tool({name: "invoke_subagent", status: "completed"}, 11, "subagent");
+  assert.deepEqual(w.check(300_010), {});
+  tool({status: "completed", rawOutput: {exit_code: 0}}, 300_011, "persistent");
+  assert.deepEqual(w.check(600_011), {stall: "next"}, "only persistent guard remained");
+});
+
+for (const mode of ["same-frame", "middle-frame", "unknown", "async"] as const)
+  test(`unnamed execute exit needs confirmed command evidence: ${mode}`, t => {
+    t.mock.method(console, "log", () => {});
+    const {w, tool} = harness(300_000);
+    const launch = {kind: "execute", status: "completed", rawOutput: "task id: PRIVATE_TASK"};
+    tool(launch, 1);
+    if (mode === "middle-frame") tool({name: "run_command"}, 2);
+    if (mode === "async") {
+      tool({name: "invoke_subagent", status: "completed"}, 2);
+      tool({name: "run_command"}, 3); // confirmed async is never downgraded
+    }
+    tool({...(mode === "same-frame" ? {name: "run_command"} : {}),
+      status: "completed", rawOutput: {exit_code: 0}}, 4);
+    tool(launch, 5); // released identity must not resurrect
+    assert.deepEqual(w.check(300_004), mode === "unknown" || mode === "async" ? {} : {stall: "turn"});
+  });
+
+test("failed acknowledgement still guards delivery but cannot credit a successful user Stop", t => {
+  t.mock.method(console, "log", () => {});
+  const {w} = harness();
+  const owner = w.turn!, token = w.requestStop(2)!;
+  w.acknowledgeStop(token, false);
+  assert.equal(owner.userStopTokens.size, 0);
+  assert.equal(owner.userStopped, false);
+  assert.equal(owner.stopTokens.has(token), true);
+  assert.deepEqual(w.check(51), {});
+  assert.match(w.check(52).failure!, /stop request/i);
+  w.beginCancelWrite("s")();
+  assert.equal(owner.stopTokens.size, 0);
+  assert.equal(owner.userStopped, false);
+  assert.deepEqual(w.check(53), {});
+});
+
+test("background counts, release marks, transport upgrade and tombstones survive inter-boundary updates", () => {
+  const b = new BackgroundTasks();
+  b.observe("A", "invoke_subagent", {}, "failed-A");
+  b.observe("B", "invoke_subagent", {}, "B");
+  b.observe("daemon", undefined, {rawInput: {IsDaemon: true}}, "B", "execute");
+  b.observe("upgrade", "run_command", {rawOutput: "task id: PRIVATE"}, "B");
+  assert.deepEqual(b.counts(), {total: 4, turn: 3, transport: 1});
+  b.endTurn("B");
+  assert.equal(b.size, 4);
+  b.observe("B", "invoke_subagent", {}, "C");
+  b.observe("upgrade", "run_command", {rawInput: {IsDaemon: true}}, "C");
+  b.observe("daemon", "run_command", {rawInput: {}, rawOutput: "task id: PRIVATE"}, "C");
+  b.startTurn("C");
+  assert.deepEqual(b.counts(), {total: 3, turn: 1, transport: 2});
+  assert.equal(b.has("A"), true); assert.equal(b.has("B"), false);
+  b.observe("B", "invoke_subagent", {}, "C");
+  assert.equal(b.has("B"), false);
 });

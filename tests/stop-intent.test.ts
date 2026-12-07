@@ -24,6 +24,31 @@ test("rollback uses captured turn, not a successor, and never clears wire cancel
  const pending=w.requestStop(3)!;next.canceled=true;w.settleStop(pending,true);
  assert.equal(turnMetadata(next).canceled,true);
 });
+for (const cleanup of ["dispose", "settle-disposed"] as const)
+for (const timedOut of [false, true])
+ test(`Stop disposal is silent and clears its deadline: ${cleanup}, timedOut=${timedOut}`, t=>{
+  const log=t.mock.method(console,"log",()=>{}),w=make();w.startTurn("original",0);
+  const owner=w.turn!,token=w.requestStop(1)!;
+  if(timedOut) assert.match(w.check(51).failure!,/stop request/i);
+  const before=log.mock.calls.length;
+  if(cleanup==="dispose") w.dispose();
+  else w.settleStop(token,"disposed");
+  assert.equal(log.mock.calls.length,before,"disposal emits no settlement log");
+  assert.equal(turnMetadata(owner).canceled,true);
+  assert.equal(owner.userStopped,false);
+  assert.equal(owner.stopTokens.size,0);
+  assert.equal(owner.userStopTokens.size,0);
+  assert.deepEqual(w.check(100),{});
+  // Late acknowledgements and repeated disposal cannot rearm or log success.
+  w.acknowledgeStop(token);w.settleStop(token,"disposed");w.dispose();
+  w.endTurn("original","canceled");w.startTurn("successor",101);
+  assert.deepEqual(w.check(200),{});
+  assert.equal(turnMetadata(owner).canceled,true);
+  assert.equal(turnMetadata(w.turn!).canceled,false);
+  const phases=log.mock.calls.filter(c=>c.arguments[0]==="[antigravity:stop]")
+   .map(c=>JSON.parse(c.arguments[1] as string).phase);
+  assert.deepEqual(phases,timedOut?["requested","timeout"]:["requested"]);
+ });
 test("Stop logs preserve original turn and allowlist across turn changes and rejection", t=>{
  const log=t.mock.method(console,"log",()=>{}),w=make();w.startTurn("original",0);
  w.activity.writeStart("PRIVATE_METHOD",0);

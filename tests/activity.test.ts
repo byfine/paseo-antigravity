@@ -97,10 +97,53 @@ test("pending write is not successful activity; stale callbacks and unknown meth
  a.writeEnd(seq-1,true,95);a.check(100,50,counts);
  const data=JSON.parse(log.mock.calls[0].arguments[1] as string);
  assert.equal(data.pendingWrite,"other");assert.equal(data.pendingWriteAgeMs,50);assert.equal(data.lastWriteCompletedAgeMs,null);
- assert.deepEqual(Object.keys(data).sort(),["transportId","turnId","turnAgeMs","quietAgeMs","firstInboundAgeMs","lastInboundAgeMs","lastWriteCompletedAgeMs","pendingWrite","pendingWriteAgeMs","openPrompts","openTools","approvals","promptResponses","textEvents","thoughtEvents","toolEvents","approvalEvents","compactionEvents"].sort());
+ assert.deepEqual(Object.keys(data).sort(),["transportId","turnId","turnAgeMs","quietAgeMs","firstInboundAgeMs","lastInboundAgeMs","lastWriteCompletedAgeMs","pendingWrite","pendingWriteAgeMs","openPrompts","openTools","approvals","promptResponses","textEvents","thoughtEvents","toolEvents","approvalEvents","compactionEvents","backgroundTasks","backgroundTurnTasks","backgroundTransportTasks","recoveryBlockedBy"].sort());
+ assert.equal(data.backgroundTasks,0);assert.equal(data.backgroundTurnTasks,0);assert.equal(data.backgroundTransportTasks,0);
+ assert.deepEqual(data.recoveryBlockedBy,[]);
  a.writeEnd(seq,false,101);a.clear();assert.equal(a.check(200,50,counts),undefined);
  assert.ok(!JSON.stringify(log.mock.calls.map(c=>c.arguments)).includes("PRIVATE_"));
 });
+for (const scope of ["none", "turn", "transport"] as const)
+ test(`quiet background counts and gate reasons are content-free: ${scope}`,t=>{
+  const log=t.mock.method(console,"log",()=>{}),w=make();w.startTurn("one",0);prompt(w);
+  if(scope!=="none") update(w,{sessionUpdate:"tool_call",toolCallId:"PRIVATE_TOOL_ID",
+   name:scope==="turn"?"invoke_subagent":"run_command",status:"completed",
+   rawInput:{IsDaemon:scope==="transport",prompt:"PRIVATE_PAYLOAD"},
+   rawOutput:{taskId:"PRIVATE_TASK_ID",output:"PRIVATE_OUTPUT"}},1);
+  w.check(101);
+  const data=JSON.parse(log.mock.calls.find(c=>c.arguments[0]==="[antigravity:quiet]")!.arguments[1] as string);
+  assert.equal(data.backgroundTasks,scope==="none"?0:1);
+  assert.equal(data.backgroundTurnTasks,scope==="turn"?1:0);
+  assert.equal(data.backgroundTransportTasks,scope==="transport"?1:0);
+  assert.deepEqual(data.recoveryBlockedBy,scope==="none"?[]:[`background_${scope}`]);
+  assert.deepEqual(w.check(300_001),scope==="none"?{stall:"one"}:{});
+  const logs=JSON.stringify(log.mock.calls.map(c=>c.arguments));
+  assert.ok(!/PRIVATE_|toolCallId|taskId/.test(logs));
+ });
+for (const gate of ["stall_disabled", "no_turn", "no_native_session", "turn_responded", "turn_canceled",
+ "turn_stop_pending", "recovery_disabled", "open_prompts", "open_tools", "approvals", "pending_stop", "replay", "pending_cancel"])
+ test(`quiet reason matches recovery gate: ${gate}`,t=>{
+  const log=t.mock.method(console,"log",()=>{});
+  const w=new Watch({startup:1_000_000,cancel:1_000_000,quietDiag:100,stall:300_000},
+   ()=>({enabled:gate!=="stall_disabled",stallMs:300_000}));
+  if(gate==="no_turn") w.activity.start("diagnostic",0);
+  else w.startTurn("one",0);
+  if(gate!=="no_turn" && gate!=="no_native_session") prompt(w);
+  if(gate==="turn_responded") {frame(w,"in",{id:1,result:{stopReason:"end_turn"}},1);prompt(w,2,2);}
+  if(gate==="turn_canceled" || gate==="pending_cancel") frame(w,"out",{method:"session/cancel",params:{sessionId:"s"}},1);
+  if(gate==="turn_stop_pending" || gate==="pending_stop") w.requestStop(1);
+  if(gate==="recovery_disabled") w.suspendRecovery();
+  if(gate==="open_prompts") prompt(w,2,1);
+  if(gate==="open_tools") update(w,{sessionUpdate:"tool_call",toolCallId:"PRIVATE_TOOL",name:"read_file",status:"in_progress"},1);
+  if(gate==="approvals") frame(w,"in",{id:"PRIVATE_APPROVAL",method:"session/request_permission",params:{sessionId:"s"}},1);
+  if(gate==="replay") frame(w,"out",{id:2,method:"session/load",params:{sessionId:"PRIVATE_SESSION"}},1);
+  assert.deepEqual(w.check(300_010),{});
+  const data=JSON.parse(log.mock.calls.find(c=>c.arguments[0]==="[antigravity:quiet]")!.arguments[1] as string);
+  assert.ok(data.recoveryBlockedBy.includes(gate));
+  if(gate==="no_turn" || gate==="no_native_session")
+   assert.deepEqual(data.recoveryBlockedBy,[gate,"open_prompts"]);
+  assert.ok(!/PRIVATE_|toolCallId|taskId/.test(JSON.stringify(log.mock.calls.map(c=>c.arguments))));
+ });
 test("successful write advances quiet clock without claiming upstream receipt",t=>{
  const log=t.mock.method(console,"log",()=>{}),a=new Activity(100),counts={openPrompts:1,openTools:0,approvals:0};
  a.start("one",0);const seq=a.writeStart("session/prompt",1);a.writeEnd(seq,true,90);

@@ -226,12 +226,12 @@ export function provider(
       // Stop IDs. Reserve before dispatch to reject collisions in either order.
       const requests = new Map<string, RequestState>();
       const stops = new Map<string, { transport: OwnedTransport; token: number }>();
-      const settleStop = (id: string, phase: "acknowledged" | "rejected" | "disposed" = "acknowledged") => {
+      const settleStop = (id: string, phase: "acknowledged" | "rejected" | "disposed" = "acknowledged", succeeded = true) => {
         const stop = stops.get(id);
         if (!stop) return;
         stops.delete(id);
-        if (phase === "acknowledged") stop.transport.watch.acknowledgeStop(stop.token);
-        else stop.transport.watch.settleStop(stop.token, phase === "rejected");
+        if (phase === "acknowledged") stop.transport.watch.acknowledgeStop(stop.token, succeeded);
+        else stop.transport.watch.settleStop(stop.token, phase);
       };
       // send() acknowledges admission, not execution. prompt_result settles
       // each queued request, including failures reported asynchronously.
@@ -422,7 +422,7 @@ export function provider(
           const settled = requests.get(e.requestId);
           if (settled?.proxy && !settled.proxyOwned) void releaseProxy(settled.proxy);
           requests.delete(e.requestId);
-          settleStop(e.requestId);
+          settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
         }
         if (e.type === "session.prompt_result")
           forgetReplacement(e.sessionId, e.clientMessageId);
@@ -480,7 +480,7 @@ export function provider(
                     : `Turn ended after foreground tools ${t.failed ? "failed" : "completed"} without returning a follow-up reply; the message was not resent.`,
                 },
               });
-            watch.endTurn(e.turnId, e.state === "completed");
+            watch.endTurn(e.turnId, e.state);
           }
         }
         if (
@@ -542,7 +542,7 @@ export function provider(
           if (input.type === "session.interrupt" && typeof input.requestId === "string" &&
               input.requestId.length > 0 && !stops.has(input.requestId)) {
             const transport = transports.get(input.sessionId);
-            const token = transport?.watch.requestStop();
+            const token = transport?.watch.requestStop(undefined, automatic ? "recovery" : "user");
             if (transport && token !== undefined) {
               stopId = input.requestId;
               stopEntry = {transport, token};

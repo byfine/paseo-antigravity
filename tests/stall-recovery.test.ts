@@ -241,6 +241,44 @@ for (const kind of ["background", "subagent", "schedule", "daemon", "cron"])
         ["original", "next-user"], "replacement cleanup still permits internal continuation");
     }
   });
+for (const kind of ["subagent", "schedule", "background", "daemon", "cron"])
+  test(`real SDK user Stop then new silent turn preserves scope safety: ${kind}`, {timeout: 10000}, async t => {
+    const h = await setup(t, `forced-${kind}`);
+    await h.prompt();
+    await h.wait(e => e.type === "timeline.item" && e.item.type === "tool_call" && e.item.status === "completed");
+    await h.c.send({type: "session.interrupt", sessionId: "s", requestId: "user-stop"});
+    await h.wait(e => e.type === "request.completed" && e.requestId === "user-stop");
+    await h.wait(e => e.type === "session.turn" && e.state === "canceled");
+    await sleep(250);
+    assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt", "session/cancel"]);
+    assert.ok(!h.events.some(recoveryNotice), "user cancellation never automatically continues");
+    const from = h.events.length;
+    await h.prompt("next-user", "PRIVATE_NEXT");
+    await h.wait(e => e.type === "session.turn" && e.state === "started", from);
+    if (kind === "daemon" || kind === "cron") {
+      await sleep(550);
+      assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt", "session/cancel", "session/prompt"]);
+      assert.ok(!h.events.slice(from).some(recoveryNotice));
+      assert.ok(!h.events.slice(from).some(terminal));
+      const quiet = h.log.mock.calls.filter(c => c.arguments[0] === "[antigravity:quiet]")
+        .map(c => JSON.parse(c.arguments[1] as string)).at(-1);
+      assert.equal(quiet.backgroundTasks, 1);
+      assert.equal(quiet.backgroundTransportTasks, 1);
+      assert.deepEqual(quiet.recoveryBlockedBy, ["background_transport"]);
+    } else {
+      await h.wait(e => e.type === "session.turn" && e.state === "completed", from);
+      assert.deepEqual((await h.trace()).map(r => r.method),
+        ["session/prompt", "session/cancel", "session/prompt", "session/cancel", "session/prompt"]);
+      assert.deepEqual(h.events.filter(e => e.type === "session.turn").map(e => e.state),
+        ["started", "canceled", "started", "canceled", "started", "completed"]);
+      assert.deepEqual(h.events.filter(e => e.type === "session.prompt_result").map(e => e.clientMessageId),
+        ["original", "next-user"]);
+      assert.ok(h.events.some(e => e.type === "timeline.item" && e.item.type === "assistant_message" && e.item.text === "RECOVERED"));
+      assert.equal((await h.trace()).at(-1)!.text, continuationPrompt(150));
+    }
+    assert.ok(!h.events.some(e => e.type === "session.runtime_failed"));
+    assert.ok(!/PRIVATE_|toolCallId|taskId/.test(JSON.stringify(h.log.mock.calls.map(c => c.arguments))));
+  });
 for (const history of ["skip", "replay"] as const)
 for (const kind of ["background", "subagent", "schedule", "daemon", "cron"])
   test(`real SDK historical ${kind} never poisons fresh recovery (${history})`, {timeout: 10000}, async t => {

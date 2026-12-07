@@ -34,6 +34,13 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     prompts++;
     const input = m.params.prompt[0].text;
     const finish = () => {text("RECOVERED"); reply({stopReason: "end_turn"}); pending = undefined;};
+    if (scenario.startsWith("forced-")) {
+      if (prompts === 1) background(scenario.slice(7));
+      // Late launcher echoes must neither resurrect turn guards nor drop persistent ones.
+      else if (prompts === 2) background(scenario.slice(7));
+      else finish();
+      return;
+    }
     if (input === "user-next" || (prompts > 1 && !["repeat", "reasoning-then-recover", "progress-recover", "progress-exhaust", "stale-tool-echo", "stale-message-echo"].includes(scenario) &&
         !(scenario.startsWith("scope-") && prompts === 2))) {finish(); return;}
     if (scenario === "reasoning-then-recover") {
