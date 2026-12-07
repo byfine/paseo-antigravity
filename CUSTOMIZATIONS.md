@@ -3,7 +3,7 @@
 ## Fork 关系
 - **本仓库**：`byfine/paseo-antigravity`
 - **上游源仓库**：`robbin/paseo-antigravity`
-- **当前已同步上游基线**：`ceb4855`（`v0.9.0+`）
+- **当前已同步上游基线**：`0aee7fe`（`v0.10.0`，同步日期：`2026-12-07`）
 
 ## 当前保留的本地定制
 - **`ae803d3`** — `feat: support Windows agy.exe in shared catalog cache key`
@@ -14,6 +14,7 @@
   - **定制内容**：在共享 catalog cache key 校验与计算中支持 Windows 下的 `agy.exe`（`path.win32` 路径判断与环境变量大小写规范化）。
 
 ## 历史冲突合并说明
+- **2026-12-07 同步 `v0.10.0`（`a21038d` + `0aee7fe`）**：上游新增改动仅涉及 `watch` / `activity` / `background-tasks` / `provider` 及发布文档，与本地 Windows `agy.exe` 定制无文件重叠、无冲突，合并后 `npm run typecheck` 与 `npm test` 全部通过。
 - 对齐上游 `a86bc21`（引入 `providerId` 参数与 `createCatalogCacheKey` 工厂函数重构）时，保留上游新接口与摘要前缀 `${providerId}:catalog/v1`，并在其上重放本地 Windows `agy.exe` 兼容逻辑（同时保留 `computeCatalogCacheKey` 与 `getCatalogCacheKey`）。
 
 ## 淘汰 / 回退上游评估标准
