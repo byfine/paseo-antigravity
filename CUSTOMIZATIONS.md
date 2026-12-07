@@ -1,0 +1,20 @@
+# Customizations
+
+## Fork 关系
+- **本仓库**：`byfine/paseo-antigravity`
+- **上游源仓库**：`robbin/paseo-antigravity`
+- **当前已同步上游基线**：`ceb4855`（`v0.9.0+`）
+
+## 当前保留的本地定制
+- **`ae803d3`** — `feat: support Windows agy.exe in shared catalog cache key`
+  - **涉及文件**：
+    - `server/catalog-cache-key.ts`
+    - `tests/catalog-cache-key.test.ts`
+    - `docs/catalog-discovery.md`
+  - **定制内容**：在共享 catalog cache key 校验与计算中支持 Windows 下的 `agy.exe`（`path.win32` 路径判断与环境变量大小写规范化）。
+
+## 历史冲突合并说明
+- 对齐上游 `a86bc21`（引入 `providerId` 参数与 `createCatalogCacheKey` 工厂函数重构）时，保留上游新接口与摘要前缀 `${providerId}:catalog/v1`，并在其上重放本地 Windows `agy.exe` 兼容逻辑（同时保留 `computeCatalogCacheKey` 与 `getCatalogCacheKey`）。
+
+## 淘汰 / 回退上游评估标准
+- 若上游后续原生支持 Windows `agy.exe` 识别与共享 catalog 缓存键计算，优先评估并改用上游实现、淘汰本地补丁并同步更新本文档。
