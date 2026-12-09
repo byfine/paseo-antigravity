@@ -84,7 +84,12 @@ export function createTransport(
     : { command: launch.command, args: launch.args, env: {} };
   const child = spawn(run.command, run.args, {
     cwd: context.cwd,
-    env: { ...launch.env, ...context.env, ...run.env },
+    env: {
+      ...(win ? { AGY_CLI_DISABLE_AUTO_UPDATE: "true" } : {}),
+      ...launch.env,
+      ...context.env,
+      ...run.env,
+    },
     shell: false,
     // Windows: the Job Object helper owns the tree; detached would only open a console.
     detached: !win,

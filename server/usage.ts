@@ -327,8 +327,12 @@ export class Usage {
       const useProcessGroup = process.platform !== "win32";
       let child;
       try {
+        const usageEnv =
+          process.platform === "win32"
+            ? { AGY_CLI_DISABLE_AUTO_UPDATE: "true", ...env }
+            : env;
         child = spawnProcess(command, args, {
-          env,
+          env: usageEnv,
           stdio: ["ignore", "pipe", "pipe"],
           detached: useProcessGroup,
         });
