@@ -28,5 +28,5 @@ jobs:
       - run: pnpm typecheck
       - name: pnpm test (SDK 0.17.3)
         run: pnpm test
-      - name: pnpm test:current (SDK 0.18.2)
+      - name: pnpm test:current (SDK 0.20.3)
         run: pnpm test:current

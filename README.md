@@ -227,7 +227,7 @@ pnpm typecheck
 pnpm test
 ```
 
-The baseline suite uses SDK `0.17.3`. Run the separate question-card suite against pinned SDK `0.18.2` with a local mock ACP CLI (no account or model calls):
+The baseline suite uses SDK `0.17.3`. Run the separate question-card suite against pinned SDK `0.20.3` with a local mock ACP CLI (no account or model calls):
 
 ```bash
 pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts
@@ -235,7 +235,9 @@ pnpm test:questions
 pnpm test:current
 ```
 
-The isolated dependency tree avoids incompatible SDK peer versions. Its test-only module hook injects the newer public SDK into the actual plugin provider, as the host does; baseline dependencies are unchanged. `test:questions` runs question-card and Stop pressure scenarios; `test:current` runs the full regression suite plus question integrations against `0.18.2`. Newer SDKs strip unknown input fields, so the pressure suite uses a genuinely invalid known field there while retaining the baseline's rejection/rollback case. See `VALIDATION.md` for results and the Stop delivery fix found during review.
+The isolated dependency tree avoids incompatible SDK peer versions. Its test-only module hook injects the newer public SDK into the actual plugin provider, as the host does; baseline dependencies are unchanged. `test:questions` runs question-card and Stop pressure scenarios; `test:current` runs the full regression suite plus question integrations against `0.20.3`. Newer SDKs strip unknown input fields, so the pressure suite uses a genuinely invalid known field there while retaining the baseline's rejection/rollback case. See `VALIDATION.md` for results and the Stop delivery fix found during review.
+
+MCP tool presentation follows upstream Paseo #12492: qualified calls and native `call_mcp_tool` wrappers carry optional `{ server, tool }` identity, and wrappers show their actual arguments rather than a shell card. The plugin does not check the host version or import newer-only SDK exports. Paseo `>=0.20.3` carries the identity through timeline rows and approvals; older hosts keep their existing approval behavior. Unknown or ambiguous qualified names are not assigned an identity. This changes presentation only, not tool execution, approval policy, or the minimum supported Paseo version.
 
 On Windows (also run in CI by `.github/workflows/windows.yml`) the same suites apply. Tests that exercise POSIX-only behavior (signal exit status, execute bits, shebang scripts, POSIX path semantics) skip there with a stated reason; grep `posixOnly(` for the list. The pipe-lifecycle tests in `tests/windows-job.test.ts` compile a native CLI fixture and need `gcc` on `PATH`. Locally they skip without it, but CI fails instead.
 

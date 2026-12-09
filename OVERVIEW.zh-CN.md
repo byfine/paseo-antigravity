@@ -20,6 +20,8 @@ Paseo 内置 Antigravity ACP Provider 的稳定性与健壮性增强版。插件
 
 新建 Agent 时选择 Better Paseo Antigravity 即可使用。不会自动迁移由 Paseo 内置 Antigravity Provider 创建的既有会话。模型选择、思考档位、斜杠命令、技能、工具审批与会话恢复均继续基于 Paseo ACP SDK 工作。Full access 模式为可选模式，默认不开启。插件绝不盲目重发原始用户 prompt；仅在静默恢复门禁全部满足时，发送一条独立、可见的防重续接提示。断连、用户 Stop 和错误不会触发自动重试。
 
+MCP 调用在名称无歧义时标明服务器和工具；原生 `call_mcp_tool` 包装调用显示实际工具参数，不再误作 shell 卡片。Paseo 0.20.3 及以上会将身份信息传递到时间线和审批，旧版宿主保持原有审批行为。此调整仅影响展示，不改变工具执行或授权策略。
+
 ### 为什么需要 SSE 静默恢复
 
 现场通过 `acp-server-*.log`、`daemon.log` 及 Mihomo 实时连接表确认：TCP 保持 `ESTABLISHED` 时，Google 服务端 `daily-cloudcode-pa.googleapis.com` 的 `streamGenerateContent?alt=sse` 偶尔在输出部分思考后静默停吐，不继续输出，也不发送 `END_STREAM`；闭源 `agy` 客户端又缺少 SSE 块间空闲读超时，导致 `session/prompt` 永久挂起，Paseo 一直显示 `running`。这是 Google 服务端 SSE 停吐与 `agy` 缺少流式读超时共同造成的上游缺陷，不是本插件自身引起的 Bug。插件在外层提供可选的安全恢复兜底（默认关闭；在插件设置页开启后默认 300 秒、最多重试 3 次），不直接调用该端点，也不绕过官方 ACP。

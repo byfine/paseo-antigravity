@@ -291,8 +291,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }, 450);
       return;
     }
-    if (text === "empty") {
-      r({ stopReason: "end_turn" });
+    if (text === "empty" || text.trim() === "/compact" || text.trim().startsWith("/compact ")) {
+      if (process.env.SCENARIO === "compact-update") {
+        update({ sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "in_progress" });
+        update({ sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "completed" });
+      }
+      r({
+        stopReason:
+          process.env.SCENARIO === "compact-refusal" ? "refusal" : "end_turn",
+      });
       pending = undefined;
       return;
     }

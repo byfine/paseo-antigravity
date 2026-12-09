@@ -1,18 +1,26 @@
 // A minimal agy for the Paseo MCP lazy proxy tests. It records the MCP servers each session
 // is given, lists tools through the `paseo` one, and makes one proxied tool_call per prompt.
 import readline from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 
 const record = (entry) => appendFileSync(process.env.WIRE_FILE,
   JSON.stringify({ ...entry, ...(process.env.SESSION_TAG ? { tag: process.env.SESSION_TAG } : {}) }) + "\n");
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const update = (u) => send({ method: "session/update", params: { sessionId: "native", update: u } });
 const META = "mcp_paseo_tool_call";
-const call = {
+const wrapped = process.env.SCENARIO === "wrapped-mcp";
+const call = wrapped ? {
+  toolCallId: "call-1", name: "call_mcp_tool", title: "Run call_mcp_tool", kind: "execute",
+  rawInput: { ServerName: "paseo", ToolName: "kill_agent", Arguments: { agentId: "a" } },
+} : {
   toolCallId: "call-1", name: META, title: `Run ${META}`, kind: "other",
   // agy adds its own toolSummary beside the arguments; a model may also put one inside.
   rawInput: { name: "kill_agent", arguments: { agentId: "a", toolSummary: "inner" }, toolSummary: "Stop agent" },
 };
+
+const execution = () => wrapped
+  ? { name: call.rawInput.ToolName, arguments: call.rawInput.Arguments }
+  : { name: "tool_call", arguments: { name: call.rawInput.name, arguments: call.rawInput.arguments } };
 
 let paseo;
 async function mcp(method, params) {
@@ -55,7 +63,11 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] };
     if (m.method === "session/load") {
       // History replays the earlier proxied call before the load reply.
-      update({ sessionUpdate: "tool_call", ...call, status: "completed", rawOutput: "killed" });
+      const history = wrapped
+        ? readFileSync(process.env.WIRE_FILE, "utf8").trim().split("\n")
+          .map(line => JSON.parse(line)).findLast(entry => entry.history)?.history
+        : undefined;
+      update({ sessionUpdate: "tool_call", ...call, ...(history ?? { status: "completed", rawOutput: "killed" }) });
       // An approval that was still pending when the session was saved is asked again.
       if (process.env.SCENARIO.startsWith("load-permission"))
         send({ id: "restored", method: "session/request_permission", params: { sessionId: m.params.sessionId,
@@ -91,9 +103,8 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   }
   if (m.id === "restored" && !m.method) {
     // An allowed restored call runs like any other.
-    const { name, arguments: args } = call.rawInput;
     const ran = m.result?.outcome?.optionId === "allow"
-      ? (await mcp("tools/call", { name: "tool_call", arguments: { name, arguments: args } })).body
+      ? (await mcp("tools/call", execution())).body
       : undefined;
     return record({ restored: m.result, ...(ran ? { ran: ran.result?.content?.[0]?.text ?? ran.error?.message } : {}) });
   }
@@ -102,13 +113,15 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     // Like agy: an allowed call is sent to the MCP server without the summary, a denied
     // one is not sent at all.
     const allowed = m.result?.outcome?.optionId === "allow" || m.result?.outcome?.optionId === "always";
-    const { name, arguments: args } = call.rawInput;
     const ran = allowed
-      ? (await mcp("tools/call", { name: "tool_call", arguments: { name, arguments: args } })).body
+      ? (await mcp("tools/call", execution())).body
       : undefined;
-    update({ sessionUpdate: "tool_call_update", toolCallId: "call-1", name: META,
-      title: `Run ${META}`, status: allowed ? "completed" : "failed",
-      rawOutput: ran?.result?.content?.[0]?.text ?? ran?.error?.message ?? "denied" });
+    const history = { status: allowed ? "completed" : "failed",
+      rawOutput: ran?.result?.content?.[0]?.text ?? ran?.error?.message ?? "denied" };
+    if (wrapped) record({ history });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "call-1",
+      // Wrapper completion deliberately omits name and input to exercise SDK merging.
+      ...(wrapped ? {} : { name: META, title: `Run ${META}` }), ...history });
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
     return send({ id: prompt, result: { stopReason: "end_turn" } });
   }

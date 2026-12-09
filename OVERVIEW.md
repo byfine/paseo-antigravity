@@ -20,6 +20,8 @@ Both providers run the official `agy acp` CLI on top of Paseo's ACP SDK and shar
 
 Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. The original user prompt is never automatically replayed. Only a guarded stall cancellation may start a separate, visible continuation prompt (at most one per stall, up to the configured limit per user round, default 3); disconnects, user Stop and errors do not trigger retries.
 
+MCP calls identify their server and tool when the name is unambiguous, and native `call_mcp_tool` wrappers show the actual tool arguments instead of a shell card. Paseo 0.20.3 and later carry this identity into timeline rows and approvals; older hosts retain their existing approval behavior. This changes presentation, not tool execution or permission policy.
+
 ### Why SSE recovery is needed
 
 Field investigations using `acp-server-*.log`, `daemon.log` and Mihomo's live connection table found that Google's `daily-cloudcode-pa.googleapis.com` `streamGenerateContent?alt=sse` can stop sending SSE after partial reasoning without `END_STREAM`, while TCP remains `ESTABLISHED`. The closed-source `agy` client lacks an SSE inter-chunk idle-read timeout, so `session/prompt` hangs and Paseo remains `running`. This upstream combination—not a defect originating in this plugin—motivates the optional outer safety net (disabled by default; default 300-second threshold and 3 retries when enabled in plugin settings). The plugin never calls that endpoint directly.

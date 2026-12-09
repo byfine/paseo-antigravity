@@ -1,5 +1,14 @@
 # Better Paseo Antigravity validation
 
+## 0.10.1 release: MCP tool identity and wrapped-call presentation
+
+- Follow upstream Paseo [#12492](https://github.com/getpaseo/paseo/pull/12492): preserve SDK-provided MCP identity; otherwise identify configured servers from `mcp__server__tool`, `mcp_server_tool`, or `server.tool` only when unambiguous. Retain the existing `paseo` history fallback. Native `call_mcp_tool` wrappers present `ServerName`, `ToolName`, and actual `Arguments` as a tool rather than a shell card, without changing the source input or tool execution.
+- No newer-only SDK runtime import or host-version check. Minimum Paseo remains `>=0.17.3`, baseline development SDK remains `0.17.3`, and the isolated current regression SDK is now `0.20.3` (with its exact Zod peer). Full structured identity on timeline rows and approvals requires the host support shipped in Paseo `0.20.3`; older hosts retain their existing approval behavior.
+- Includes the already-merged [PR #15](https://github.com/robbin/paseo-antigravity/pull/15) fix suppressing false empty-turn warnings for successful bare `/compact` turns. The release was tested after fast-forwarding to that merge (`6cf47ad`).
+- macOS release-source verification: `pnpm typecheck`, `git diff --check`, and frozen-lockfile installation of the current SDK passed. SDK `0.17.3`: 718 passed / 10 Windows-only skipped; SDK `0.20.3`: 743 passed / 10 skipped; isolated SDK `0.18.2`: 743 passed / 10 skipped. All final runs had zero failures and zero cancellations.
+- Independent Paseo Programmer review and follow-up found no blocking issues. Review follow-ups require modern approval detail to exist and replay the wrapper fixture's actual successful or denied outcome. Coverage includes malformed wrappers, ambiguous names, approval/actual-execution agreement, one execution on allow and none on deny, unnamed completion updates, and history replay.
+- Scope limits: SDK/mock-subprocess verification does not establish live `agy`, desktop/mobile UI, or interactive Windows acceptance. The combination of a native wrapper around the lazy proxy's `tool_call` is not covered by the new integration tests. No tool-policy, recovery, background-guard, or proxy-forwarding behavior was changed by the MCP presentation patch.
+
 ## 0.10.0 release: optional custom provider clone and recovery/watch fixes
 
 ### Maintainer release verification (2026-12-07)

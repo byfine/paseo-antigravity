@@ -466,7 +466,11 @@ export function provider(
             const metadata = turnMetadata(t);
             console.log("[antigravity:turn-end]", JSON.stringify({ sessionId: e.sessionId,
               state: e.state, ...metadata, endedAt: Date.now() }));
-            const empty = !t.text && !t.results;
+            const silentCompact =
+              t.stopReason === "end_turn" &&
+              t.errorCode === undefined &&
+              (t.bareCompact === true || (t.bareCompact === undefined && t.compacted));
+            const empty = !t.text && !t.results && !silentCompact;
             if (e.state === "completed" && !metadata.canceled && !t.replaced &&
                 (empty || ((t.completed + t.failed) > 0 && !t.trailingText)))
               emit({

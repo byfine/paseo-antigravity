@@ -5,6 +5,13 @@ import type {
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 
+// Optional on newer hosts; keep the minimum public SDK importable.
+type McpCall = AcpToolCallSnapshot & { mcp?: { server: string; tool: string } };
+const wrappedMcpInput = z.object({
+  ServerName: z.string().min(1),
+  ToolName: z.string().min(1),
+  Arguments: z.json().optional(),
+});
 const shellInput = z.object({ CommandLine: z.string() });
 const shellOutput = z.object({
   output: z.string().optional(),
@@ -37,8 +44,24 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
   call,
   context,
 ) => {
-  if (call.name?.startsWith("mcp_")) {
-    return mapMcpCall(call, call.name, context.mcpServerNames ?? []);
+  if (call.name === "call_mcp_tool") {
+    const wrapped = wrappedMcpInput.safeParse(call.input).data;
+    if (wrapped) {
+      const mcp = { server: wrapped.ServerName, tool: wrapped.ToolName };
+      const mapped: McpCall = {
+        ...call,
+        name: `${mcp.server}.${mcp.tool}`,
+        mcp,
+        detail: { type: "unknown", input: wrapped.Arguments ?? null, output: call.output },
+      };
+      return mapped;
+    }
+  }
+  const mcp = (call as McpCall).mcp ?? (call.name
+    ? readMcpIdentity(call.name, [...(context.mcpServerNames ?? []), "paseo"])
+    : undefined);
+  if (mcp || call.name?.startsWith("mcp_")) {
+    return mapMcpCall(call, mcp);
   }
   if (call.name === "edit_file") {
     const input = fileEdit.safeParse(call.input).data;
@@ -103,18 +126,19 @@ function mapNativeDetail(
   };
 }
 
-function mapMcpCall(
-  call: AcpToolCallSnapshot,
-  wireName: string,
-  serverNames: readonly string[],
-): AcpToolCallSnapshot {
-  const qualifiedName = wireName.slice("mcp_".length);
-  // The wire uses the same separator inside names and between the server and tool.
-  // Paseo's own server can also appear when replaying with MCP disabled.
-  const matchingServers = [...new Set([...serverNames, "paseo"])].filter(
-    (name) => qualifiedName.startsWith(`${name}_`),
-  );
-  const server = matchingServers.length === 1 ? matchingServers[0] : undefined;
+// Match the public SDK's parser without importing its newer-only export.
+// Only a known server can split a qualified name; ambiguous matches stay unread.
+function readMcpIdentity(name: string, serverNames: readonly string[]): McpCall["mcp"] {
+  const matches = [...new Set(serverNames)].flatMap(server => {
+    const prefix = [`mcp__${server}__`, `mcp_${server}_`, `${server}.`].find(
+      candidate => name.startsWith(candidate) && name.length > candidate.length,
+    );
+    return prefix ? [{ server, tool: name.slice(prefix.length) }] : [];
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function mapMcpCall(call: AcpToolCallSnapshot, mcp: McpCall["mcp"]): McpCall {
   let input = call.input;
   if (typeof input === "object" && input !== null && !Array.isArray(input)) {
     const { toolSummary: _summary, ...args } = input;
@@ -122,9 +146,8 @@ function mapMcpCall(
   }
   return {
     ...call,
-    name: server
-      ? `${server}.${qualifiedName.slice(server.length + 1)}`
-      : wireName,
+    name: mcp ? `${mcp.server}.${mcp.tool}` : call.name,
+    ...(mcp ? { mcp } : {}),
     detail: { type: "unknown", input, output: call.output },
   };
 }

@@ -36,6 +36,8 @@ interface Turn {
   text: boolean;
   trailingText: boolean;
   resumed: boolean;
+  bareCompact?: boolean;
+  compacted: boolean;
   results: number;
   completed: number;
   failed: number;
@@ -43,6 +45,7 @@ interface Turn {
 interface StopDelivery {
   owner?: Turn;
   written: boolean;
+  sessionId?: string;
 }
 interface PendingStop {
   delivery: StopDelivery;
@@ -80,6 +83,17 @@ const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+
+function isBareCompactPrompt(prompt: unknown): boolean {
+  if (!Array.isArray(prompt) || prompt.length === 0) return false;
+  let text = "";
+  for (const block of prompt) {
+    const item = record(block);
+    if (item.type !== "text" || typeof item.text !== "string") return false;
+    text += item.text;
+  }
+  return text.trim() === "/compact";
+}
 
 /** One state per native session. Tool payloads are inspected only for background safety. */
 export class Watch {
@@ -211,7 +225,10 @@ export class Watch {
       // Ownerless Stops cover restored approvals / blocked writes after turn end.
       .filter(d => !d.owner || d.owner.nativeSessionId === sessionId));
     return () => {
-      for (const delivery of deliveries) delivery.written = true;
+      for (const delivery of deliveries) {
+        delivery.written = true;
+        delivery.sessionId = sessionId;
+      }
       for (const [token, stop] of this.stops)
         if (stop.acknowledged && deliveries.has(stop.delivery)) this.settleStop(token);
     };
@@ -264,7 +281,7 @@ export class Watch {
     this.stallReported = false;
     this.turn = { turnId, startedAt: now, canceled: false, stopTokens: new Set(),
       userStopTokens: new Set(), userStopped: false, wireCanceled: false, replaced: false,
-      text: false, trailingText: false, resumed: false, results: 0, completed: 0, failed: 0 };
+      text: false, trailingText: false, resumed: false, compacted: false, results: 0, completed: 0, failed: 0 };
   }
   private session(id: string): Session {
     let s = this.sessions.get(id);
@@ -335,7 +352,12 @@ export class Watch {
         if (m.method === "session/load" && sid)
           this.session(sid).replay = true;
         if (m.method === "session/prompt" && sid) {
-          if (this.turn) this.turn.nativeSessionId = sid;
+          if (this.turn) {
+            this.turn.nativeSessionId = sid;
+            const bareCompact = isBareCompactPrompt(p.prompt);
+            this.turn.bareCompact =
+              this.turn.bareCompact === undefined ? bareCompact : this.turn.bareCompact && bareCompact;
+          }
           const s = this.session(sid);
           s.replay = false;
           s.prompts.add(id);
@@ -455,6 +477,13 @@ export class Watch {
     if (turn && messageOwned && u.sessionUpdate === "agent_thought_chunk" &&
         content.type === "text" && typeof content.text === "string" && content.text.trim())
       turn.resumed = true;
+    if (turn && u.sessionUpdate === "compaction_update" && u.status === "completed")
+      turn.compacted = true;
+    if (
+      turn &&
+      (u.sessionUpdate === "compaction_update" || u.sessionUpdate === "compaction_summary_chunk")
+    )
+      turn.resumed = true;
     if (typeof u.toolCallId === "string") {
       const old = s.tools.get(u.toolCallId),
         input = record(u.rawInput);
@@ -484,6 +513,12 @@ export class Watch {
       }
       else s.tools.set(u.toolCallId, tool);
     }
+  }
+  private stopAwaitingWireCancel(token: number): boolean {
+    const delivery = this.stops.get(token)?.delivery;
+    if (!delivery?.written || !delivery.sessionId) return false;
+    const s = this.sessions.get(delivery.sessionId);
+    return Boolean(s && (s.cancelPrompts.size || s.cancelTools.size || s.cancelApprovals.size));
   }
   check(now: number): WatchResult {
     for (const call of this.calls.values()) {
@@ -516,7 +551,7 @@ export class Watch {
     const failure = this.activity.check(now, this.limits.cancel, {
       ...this.counts(), backgroundTasks: backgroundTurnTasks + backgroundTransportTasks,
       backgroundTurnTasks, backgroundTransportTasks, recoveryBlockedBy: this.recoveryBlockReasons(),
-    });
+    }, (token) => this.stopAwaitingWireCancel(token));
     if (failure) return {failure};
     this.reconcileRecovery(now);
     const since = this.quietSince;

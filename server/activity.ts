@@ -73,8 +73,13 @@ export class Activity {
       if (l.lastWrite !== undefined) l.lastWrite = rebase(l.lastWrite);
     }
   }
-  check(now: number, cancelMs: number, counts: ActivityCounts): string | undefined {
-    for (const [token, stop] of this.stops) if (now - stop.at >= cancelMs) {
+  check(
+    now: number,
+    cancelMs: number,
+    counts: ActivityCounts,
+    isAwaitingWireCancel: (token: number) => boolean = () => false,
+  ): string | undefined {
+    for (const [token, stop] of this.stops) if (!isAwaitingWireCancel(token) && now - stop.at >= cancelMs) {
       this.stopLog("timeout", token);
       return "Antigravity stop request did not finish transmitting in time; closed this session process without resending the message.";
     }

@@ -89,3 +89,59 @@ test("wire diagnostics allow only metadata, never free-form stop/error content",
     "results", "completed", "failed", "openTools"].sort());
   assert.ok(!JSON.stringify(data).includes("PRIVATE_"));
 });
+test("tracks bare /compact prompts and live compaction completion without leaking log fields", () => {
+  const w = new Watch();
+  w.startTurn("turn:bare", 0);
+  frame(w, "out", {
+    id: 1,
+    method: "session/prompt",
+    params: { sessionId: "s", prompt: [{ type: "text", text: "  /compact\n" }] },
+  });
+  assert.equal(w.turn!.bareCompact, true);
+  assert.equal(w.turn!.compacted, false);
+  update(w, { sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" });
+  assert.equal(w.turn!.compacted, false);
+  update(w, { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+  assert.equal(w.turn!.compacted, true);
+
+  frame(w, "out", {
+    id: 2,
+    method: "session/prompt",
+    params: { sessionId: "s", prompt: [{ type: "text", text: "follow up" }] },
+  });
+  assert.equal(w.turn!.bareCompact, false);
+
+  w.startTurn("turn:args", 0);
+  frame(w, "out", {
+    id: 3,
+    method: "session/prompt",
+    params: { sessionId: "s", prompt: [{ type: "text", text: "/compact summarize" }] },
+  });
+  assert.equal(w.turn!.bareCompact, false);
+
+  w.startTurn("turn:image", 0);
+  frame(w, "out", {
+    id: 4,
+    method: "session/prompt",
+    params: {
+      sessionId: "s",
+      prompt: [
+        { type: "text", text: "/compact" },
+        { type: "image", data: "AA==", mimeType: "image/png" },
+      ],
+    },
+  });
+  assert.equal(w.turn!.bareCompact, false);
+
+  frame(w, "out", { id: 5, method: "session/load", params: { sessionId: "s" } });
+  update(w, { sessionUpdate: "compaction_update", compactionId: "hist", status: "completed" });
+  frame(w, "in", { id: 5, result: {} });
+  w.startTurn("turn:after-replay", 0);
+  frame(w, "out", {
+    id: 6,
+    method: "session/prompt",
+    params: { sessionId: "s", prompt: [{ type: "text", text: "hello" }] },
+  });
+  assert.equal(w.turn!.compacted, false);
+  assert.equal(w.turn!.bareCompact, false);
+});

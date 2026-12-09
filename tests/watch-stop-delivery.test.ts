@@ -168,3 +168,22 @@ test("transport disposal drops delivery bookkeeping; late completion is harmless
   w.acknowledgeStop(token);
   assert.deepEqual(w.check(1000), {});
 });
+
+test("transmitted cancel waiting on CLI reply keeps the cancel-request reason before SDK interrupt settles", () => {
+  const w = make(), token = w.requestStop(1)!;
+  // SDK >=0.20 waits for the active prompt to settle before acknowledging session.interrupt.
+  // Once session/cancel has been written and armed its wire deadline, the earlier transmit
+  // deadline must not preempt the concrete cancel-request timeout.
+  w.observe("out", {jsonrpc: "2.0", method: "session/cancel", params: {sessionId: "s"}}, 10);
+  const written = w.beginCancelWrite("s");
+  // Still blocked before the local write completes.
+  assert.match(w.check(51).failure!, /stop request.*transmitting/i);
+  written();
+  assert.deepEqual(w.check(59), {});
+  assert.match(w.check(60).failure!, /cancel request/i);
+  // Once the prompt settles, an unacknowledged SDK Stop is bounded again.
+  w.observe("in", {jsonrpc: "2.0", id: 1, result: {stopReason: "cancelled"}}, 60);
+  assert.match(w.check(60).failure!, /stop request.*transmitting/i);
+  w.acknowledgeStop(token);
+  assert.deepEqual(w.check(1000), {});
+});

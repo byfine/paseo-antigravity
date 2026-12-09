@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import * as acpSdk from "@getpaseo/plugin/server/acp";
 import { provider } from "../server/provider.ts";
 import type { createMcpProxy } from "../server/mcp-proxy.ts";
 import type { McpProxySettingsStore } from "../server/settings-store.ts";
@@ -20,6 +21,14 @@ interface Wire {
   tag?: string;
 }
 const tool = (name: string) => ({ name, description: name, inputSchema: { type: "object", properties: {} } });
+
+// Test both host contracts, without inferring support from the event under test.
+const hasMcpIdentity = "parseMcpToolName" in acpSdk;
+function assertMcpPermission(request: Extract<ProviderEvent, { type: "session.permission" }>["request"], tool: string) {
+  assert.equal(request.name, hasMcpIdentity ? `paseo.${tool}` : `mcp_paseo_${tool}`);
+  assert.deepEqual((request as { mcp?: unknown }).mcp,
+    hasMcpIdentity ? { server: "paseo", tool } : undefined);
+}
 
 async function setup(options: { store?: { enabled: boolean; directTools?: string[] }; scenario?: string;
   createMcpProxy?: typeof createMcpProxy; tools?: string[]; hold?: boolean } = {}) {
@@ -223,7 +232,7 @@ for (const behavior of ["allow", "deny"] as const)
       await prompt(h);
       const permission = await h.wait((e) => e.type === "session.permission", from);
       assert.ok(permission.type === "session.permission");
-      assert.equal(permission.request.name, "mcp_paseo_kill_agent");
+      assertMcpPermission(permission.request, "kill_agent");
       assert.equal(permission.request.title, "Run mcp_paseo_kill_agent");
       assert.deepEqual(permission.request.input, { agentId: "a" });
       // A lasting grant on the meta-tool would cover every tool behind it.
@@ -237,19 +246,70 @@ for (const behavior of ["allow", "deny"] as const)
       assert.deepEqual((await h.wire()).at(-1), { approval: { outcome: { outcome: "selected", optionId: behavior } } });
       // What ran upstream is the tool and arguments the card showed, or nothing at all.
       assert.deepEqual(h.ran, behavior === "allow"
-        ? [{ name: permission.request.name.slice("mcp_paseo_".length), arguments: permission.request.input }] : []);
+        ? [{ name: "kill_agent", arguments: permission.request.input }] : []);
       // Newer hosts render the card from `detail`; it must show the same arguments.
       const detail = (permission.request as { detail?: { type: string; input?: unknown } }).detail;
-      if (detail) assert.deepEqual(detail, { type: "unknown", input: { agentId: "a" }, output: null });
+      if (hasMcpIdentity || detail) assert.deepEqual(detail, { type: "unknown", input: { agentId: "a" }, output: null });
       const calls = h.rows.slice(from).flatMap((e) => e.type === "timeline.item" && e.item.type === "tool_call" ? [e.item] : []);
       assert.ok(calls.length > 0);
       for (const item of calls) {
         assert.equal(item.name, "paseo.kill_agent");
+        assert.deepEqual((item as { mcp?: unknown }).mcp,
+          hasMcpIdentity ? { server: "paseo", tool: "kill_agent" } : undefined);
         assert.ok(!JSON.stringify(item).includes("mcp_paseo_tool_call"), JSON.stringify(item));
       }
       const done = calls.at(-1)!;
       assert.equal(done.status, behavior === "allow" ? "completed" : "failed");
       assert.deepEqual(done.detail, { type: "unknown", input: { agentId: "a" },
+        output: behavior === "allow" ? "ran kill_agent" : "denied" });
+    } finally { await h.close(); }
+  });
+
+for (const behavior of ["allow", "deny"] as const)
+  test(`a wrapped native MCP ${behavior} preserves the actual arguments through completion and replay`, { timeout: 15000 }, async () => {
+    const h = await setup({ store: { enabled: false }, scenario: "wrapped-mcp" });
+    try {
+      await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config: h.config() });
+      const opened = await h.wait((e) => e.type === "session.opened");
+      await h.wait((e) => e.type === "session.ready");
+      const from = h.rows.length;
+      await prompt(h);
+      const permission = await h.wait((e) => e.type === "session.permission", from);
+      assert.ok(permission.type === "session.permission");
+      assert.equal(permission.request.name, hasMcpIdentity ? "paseo.kill_agent" : "call_mcp_tool");
+      assert.deepEqual((permission.request as { mcp?: unknown }).mcp,
+        hasMcpIdentity ? { server: "paseo", tool: "kill_agent" } : undefined);
+      // The ACP wire input stays native; modern approval cards use the presented detail.
+      assert.deepEqual(permission.request.input,
+        { ServerName: "paseo", ToolName: "kill_agent", Arguments: { agentId: "a" } });
+      const detail = (permission.request as { detail?: unknown }).detail;
+      if (hasMcpIdentity || detail) assert.deepEqual(detail, { type: "unknown", input: { agentId: "a" }, output: null });
+      await h.c.send({ type: "session.permission", sessionId: "s", permissionId: permission.request.id,
+        response: { behavior, selectedActionId: behavior } });
+      await h.wait((e) => e.type === "session.turn" && e.state === "completed", from);
+      assert.deepEqual(h.ran, behavior === "allow" ? [{ name: "kill_agent", arguments: { agentId: "a" } }] : []);
+      const calls = h.rows.slice(from).flatMap((e) => e.type === "timeline.item" && e.item.type === "tool_call" ? [e.item] : []);
+      assert.ok(calls.length > 0);
+      for (const item of calls) {
+        assert.equal(item.name, "paseo.kill_agent");
+        assert.deepEqual((item as { mcp?: unknown }).mcp,
+          hasMcpIdentity ? { server: "paseo", tool: "kill_agent" } : undefined);
+      }
+      assert.deepEqual(calls.at(-1)!.detail, { type: "unknown", input: { agentId: "a" },
+        output: behavior === "allow" ? "ran kill_agent" : "denied" });
+      assert.equal(calls.at(-1)!.status, behavior === "allow" ? "completed" : "failed");
+      await h.c.send({ type: "session.close", requestId: "close", sessionId: "s" });
+      await h.wait((e) => e.type === "session.closed");
+      assert.ok(opened.type === "session.opened");
+      const replayFrom = h.rows.length;
+      await h.c.send({ type: "session.open", sessionId: "r", requestId: "restore", history: "replay",
+        config: h.config(), persistence: opened.persistence });
+      await h.wait((e) => e.type === "session.ready" && e.sessionId === "r", replayFrom);
+      const replay = h.rows.slice(replayFrom).find((e) => e.type === "timeline.item" && e.item.type === "tool_call");
+      assert.ok(replay?.type === "timeline.item" && replay.item.type === "tool_call");
+      assert.equal(replay.item.name, "paseo.kill_agent");
+      assert.equal(replay.item.status, behavior === "allow" ? "completed" : "failed");
+      assert.deepEqual(replay.item.detail, { type: "unknown", input: { agentId: "a" },
         output: behavior === "allow" ? "ran kill_agent" : "denied" });
     } finally { await h.close(); }
   });
@@ -264,7 +324,7 @@ test("a live call in a session without the proxy is shown and approved as it is"
     const permission = await h.wait((e) => e.type === "session.permission", from);
     assert.ok(permission.type === "session.permission");
     // Without the proxy this name is the upstream's own tool: nothing is renamed or removed.
-    assert.equal(permission.request.name, "mcp_paseo_tool_call");
+    assertMcpPermission(permission.request, "tool_call");
     assert.deepEqual(permission.request.input, { name: "kill_agent", arguments: { agentId: "a", toolSummary: "inner" }, toolSummary: "Stop agent" });
     assert.deepEqual(permission.request.actions?.map((action) => action.id), ["always", "allow", "deny"]);
     await h.c.send({ type: "session.permission", sessionId: "s", permissionId: permission.request.id,
@@ -295,6 +355,7 @@ test("an MCP server that shares the meta-tools' wire names keeps the session unp
     const permission = await h.wait((e) => e.type === "session.permission", from);
     assert.ok(permission.type === "session.permission");
     assert.equal(permission.request.name, "mcp_paseo_tool_call");
+    assert.equal((permission.request as { mcp?: unknown }).mcp, undefined);
     assert.equal(permission.request.actions?.length, 3);
   } finally { await h.close(); }
 });
@@ -318,7 +379,7 @@ test("a Paseo tool already named like a meta-tool keeps the session unproxied", 
     await prompt(h);
     const permission = await h.wait((e) => e.type === "session.permission", from);
     assert.ok(permission.type === "session.permission");
-    assert.equal(permission.request.name, "mcp_paseo_tool_call");
+    assertMcpPermission(permission.request, "tool_call");
     assert.deepEqual(permission.request.actions?.map((action) => action.id), ["always", "allow", "deny"]);
     await h.c.send({ type: "session.permission", sessionId: "s", permissionId: permission.request.id,
       response: { behavior: "allow", selectedActionId: "allow" } });
@@ -512,13 +573,13 @@ for (const enabled of [false, true])
       assert.ok(permission.type === "session.permission");
       if (enabled) {
         // This session has the proxy, so the name is its meta-tool: the real tool, once.
-        assert.equal(permission.request.name, "mcp_paseo_kill_agent");
+        assertMcpPermission(permission.request, "kill_agent");
         assert.deepEqual(permission.request.input, { agentId: "a" });
         assert.deepEqual(permission.request.actions?.map((action) => action.id), ["allow", "deny"]);
       } else {
         // No proxy now, so the name can only be an upstream tool. An approval the user can
         // still answer is not rewritten from a guess about history.
-        assert.equal(permission.request.name, "mcp_paseo_tool_call");
+        assertMcpPermission(permission.request, "tool_call");
         assert.deepEqual(permission.request.input, { name: "kill_agent", arguments: { agentId: "a", toolSummary: "inner" }, toolSummary: "Stop agent" });
         assert.deepEqual(permission.request.actions?.map((action) => action.id), ["always", "allow", "deny"]);
       }
@@ -576,7 +637,7 @@ test("an approval that arrives before agy has listed any tool still runs exactly
     assert.equal(loaded.tools, undefined);
     assert.equal(h.seen.length, listed + 1);
     assert.ok(permission.type === "session.permission");
-    assert.equal(permission.request.name, "mcp_paseo_kill_agent");
+    assertMcpPermission(permission.request, "kill_agent");
     assert.deepEqual(permission.request.input, { agentId: "a" });
     assert.deepEqual(permission.request.actions?.map((action) => action.id), ["allow", "deny"]);
     await h.c.send({ type: "session.permission", sessionId: "r", permissionId: permission.request.id,

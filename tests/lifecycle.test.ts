@@ -19,14 +19,22 @@ const config: ProviderSessionConfig = {
   settings: {},
   persist: true,
 };
-async function setup(scenario = "", extra: Record<string, string> = {}) {
+async function setup(
+  scenario = "",
+  extra: Record<string, string> = {},
+  capabilities: ("prompt.message" | "prompt.command" | "session.persistence" | "permission")[] = [
+    "prompt.message",
+    "session.persistence",
+    "permission",
+  ],
+) {
   const c = await provider({
     checkVersion: async () => "1.5.15",
     limits: { startup: 2000, cancel: 80 },
     closeTimeoutMs: 150,
   }).connect({
     versions: [1],
-    capabilities: ["prompt.message", "session.persistence", "permission"],
+    capabilities,
     launch: {
       command: process.execPath,
       args: [fileURLToPath(new URL("./fixture.mjs", import.meta.url))],
@@ -738,6 +746,105 @@ test(
       const e = await h.wait((e) => e.type === "request.failed");
       assert.ok(
         e.type === "request.failed" && e.error.message.includes("sign-in"),
+      );
+    } finally {
+      await h.c.close();
+    }
+  },
+);
+test(
+  "bare /compact completes silently without antigravity-empty while preserving real empty warnings",
+  { timeout: 6000 },
+  async () => {
+    const h = await setup("", {}, [
+      "prompt.message",
+      "prompt.command",
+      "session.persistence",
+      "permission",
+    ]);
+    try {
+      await h.open();
+      for (const text of ["/compact", "  /compact\n"]) {
+        const from = await h.prompt(text);
+        await h.wait((e) => e.type === "session.turn" && e.state === "completed", from);
+        assert.ok(
+          !h.rows.slice(from).some(
+            (e) => e.type === "session.notice" && e.notice.id === "antigravity-empty",
+          ),
+        );
+      }
+
+      const cmdFrom = h.rows.length;
+      await h.c.send({
+        type: "session.prompt",
+        sessionId: "s",
+        prompt: {
+          clientMessageId: "compact-cmd",
+          delivery: "auto",
+          input: { type: "command", name: "compact", arguments: "" },
+        },
+      });
+      await h.wait((e) => e.type === "session.turn" && e.state === "completed", cmdFrom);
+      assert.ok(
+        !h.rows.slice(cmdFrom).some(
+          (e) => e.type === "session.notice" && e.notice.id === "antigravity-empty",
+        ),
+      );
+
+      for (const text of ["/compact summarize this", "empty"]) {
+        const from = await h.prompt(text);
+        await h.wait((e) => e.type === "session.turn" && e.state === "completed", from);
+        assert.ok(
+          h.rows.slice(from).some(
+            (e) => e.type === "session.notice" && e.notice.id === "antigravity-empty",
+          ),
+        );
+      }
+    } finally {
+      await h.c.close();
+    }
+  },
+);
+test(
+  "bare /compact with abnormal stopReason still emits antigravity-empty",
+  { timeout: 5000 },
+  async () => {
+    const h = await setup("compact-refusal");
+    try {
+      await h.open();
+      const from = await h.prompt("/compact");
+      await h.wait((e) => e.type === "session.turn" && e.state === "completed", from);
+      assert.ok(
+        h.rows.slice(from).some(
+          (e) => e.type === "session.notice" && e.notice.id === "antigravity-empty",
+        ),
+      );
+    } finally {
+      await h.c.close();
+    }
+  },
+);
+test(
+  "compaction_update keeps ordinary unanswered turns warned while silencing bare /compact",
+  { timeout: 5000 },
+  async () => {
+    const h = await setup("compact-update");
+    try {
+      await h.open();
+      const compactFrom = await h.prompt("/compact");
+      await h.wait((e) => e.type === "session.turn" && e.state === "completed", compactFrom);
+      assert.ok(
+        !h.rows.slice(compactFrom).some(
+          (e) => e.type === "session.notice" && e.notice.id === "antigravity-empty",
+        ),
+      );
+
+      const emptyFrom = await h.prompt("empty");
+      await h.wait((e) => e.type === "session.turn" && e.state === "completed", emptyFrom);
+      assert.ok(
+        h.rows.slice(emptyFrom).some(
+          (e) => e.type === "session.notice" && e.notice.id === "antigravity-empty",
+        ),
       );
     } finally {
       await h.c.close();
