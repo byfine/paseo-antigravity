@@ -12,6 +12,11 @@
     - `tests/catalog-cache-key.test.ts`
     - `docs/catalog-discovery.md`
   - **定制内容**：在共享 catalog cache key 校验与计算中支持 Windows 下的 `agy.exe`（`path.win32` 路径判断与环境变量大小写规范化）。
+- **`8cd0277`** — `fix: disable agy background auto-updater on Windows to prevent console window flash`
+  - **涉及文件**：
+    - `server/usage.ts`
+    - `server/transport.ts`
+  - **定制内容**：在 Windows 上为 `agy.exe` 子进程默认注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（允许外部环境覆写），避免 `agy --bg-updater` 后台拉起 `agy --version` 时弹出可见控制台黑框。
 
 ## 历史冲突合并说明
 - **2026-12-07 同步 `v0.10.0`（`a21038d` + `0aee7fe`）**：上游新增改动仅涉及 `watch` / `activity` / `background-tasks` / `provider` 及发布文档，与本地 Windows `agy.exe` 定制无文件重叠、无冲突，合并后 `npm run typecheck` 与 `npm test` 全部通过。
