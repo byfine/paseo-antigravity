@@ -1,4 +1,6 @@
-import type { AcpTransformer, AcpOptions } from "@getpaseo/plugin/server/acp";
+import { createHash } from "node:crypto";
+import type { AcpTransformer, AcpOptions, AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
+import type { ProviderMode, ProviderError } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import { mapToolCall } from "./tool-calls";
 
@@ -21,7 +23,68 @@ const capability = z.object({
     systemPrompt: z.object({ append: z.literal(true) }),
   }),
 });
-export const vendor: AcpTransformer = {
+// Newer host metadata/hooks, kept local so the 0.17.3 SDK remains supported.
+type NativeModeMetadata = {
+  permissionTier: "safe" | "moderate" | "dangerous";
+  icon: string;
+  isUnattended?: boolean;
+};
+type CompatibleTransformer = AcpTransformer & {
+  turnEnd(context: { stopReason: string; lastAssistantMessage?: string }):
+    { state: "failed"; error: ProviderError } | null;
+};
+type CompatibleOptions = AcpOptions & {
+  includeToolCall: (toolCall: AcpToolCallSnapshot) => boolean;
+  autoAcceptMode: NonNullable<AcpOptions["autoAcceptMode"]> & {
+    mode: ProviderMode & { permissionTier: "dangerous" };
+  };
+};
+
+const nativeModeMetadata = new Map<string, NativeModeMetadata>([
+  ["default", { permissionTier: "safe", icon: "Shield" }],
+  ["plan", { permissionTier: "safe", icon: "ShieldEllipsis" }],
+  ["accept-edits", { permissionTier: "moderate", icon: "ShieldPlus" }],
+  ["auto", { permissionTier: "dangerous", isUnattended: false, icon: "ShieldAlert" }],
+]);
+const fullAccessMode = {
+  id: "full-access",
+  label: "Full access",
+  description: "Approve tool requests without asking.",
+  icon: "ShieldOff",
+  colorTier: "dangerous",
+  permissionTier: "dangerous",
+} as const;
+
+export const modeMetadataFingerprint = createHash("sha256")
+  .update(JSON.stringify([[...nativeModeMetadata.entries()], fullAccessMode]))
+  .digest("hex")
+  .slice(0, 12);
+
+function decorateModes(modes: readonly ProviderMode[]): ProviderMode[] {
+  return modes.map(mode => {
+    const metadata = nativeModeMetadata.get(mode.id);
+    return metadata ? { ...mode, ...metadata } : mode;
+  });
+}
+
+export const relayedSubagentToolCallId =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:.+$/i;
+const trailingExecutorError = /\n⚠ ((?:agent executor error|failed to construct executor): [^\r\n]+)\n$/;
+const standaloneExecutorError = /^(?:⚠\ufe0f?\s*)?((?:agent executor error|failed to construct executor): [^\r\n]+)\n?$/;
+
+export const vendor: CompatibleTransformer = {
+  discover(catalog) {
+    return { ...catalog, modes: decorateModes(catalog.modes) };
+  },
+  config(state) {
+    return { ...state, modes: decorateModes(state.modes) };
+  },
+  turnEnd({ stopReason, lastAssistantMessage }) {
+    if (stopReason !== "end_turn" || !lastAssistantMessage) return null;
+    const match = trailingExecutorError.exec(lastAssistantMessage) ??
+      standaloneExecutorError.exec(lastAssistantMessage);
+    return match ? { state: "failed", error: { message: match[1] } } : null;
+  },
   command(command) {
     return {
       ...command,
@@ -40,7 +103,8 @@ export const vendor: AcpTransformer = {
     };
   },
 };
-export const options: AcpOptions = {
+export const options: CompatibleOptions = {
+  includeToolCall: toolCall => !relayedSubagentToolCallId.test(toolCall.id),
   startupTimeoutMs: 95000,
   perModelThinkingOptions: true,
   waitForInitialCommands: true,
@@ -64,13 +128,7 @@ export const options: AcpOptions = {
     },
   },
   autoAcceptMode: {
-    mode: {
-      id: "full-access",
-      label: "Full access",
-      description: "Approve tool requests without asking.",
-      icon: "ShieldOff",
-      colorTier: "dangerous",
-    },
+    mode: fullAccessMode,
     nativeMode: "default",
     default: false,
   },

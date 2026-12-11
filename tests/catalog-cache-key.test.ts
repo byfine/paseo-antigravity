@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { delimiter } from "node:path";
+import { createHash } from "node:crypto";
+import { modeMetadataFingerprint } from "../server/vendor.ts";
 import type { ProviderCatalogOptions, ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { computeCatalogCacheKey, createCatalogCacheKey, getCatalogCacheKey } from "../server/catalog-cache-key.ts";
 import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID, provider } from "../server/provider.ts";
@@ -28,13 +30,18 @@ test("provider exposes the shared catalog identity on its outer registration", a
     assert.equal(await provider().getCatalogCacheKey!({ ...target, launch }), expected);
 });
 
-test("default catalog identity is byte-for-byte compatible and custom providers are isolated", async () => {
+test("mode metadata invalidates old catalogs while custom providers stay isolated", async () => {
   const input = {
     scope: "global" as const,
     launch: { ...launch, env: { Z: "fixture", HOME: "/home/fixture" } },
   };
-  // Golden value from the pre-factory JSON/hash format, not computed by the new implementation.
-  const historical = "v1:f1402e57dd616fbbe824bc44542f055fc13656ed9a4c44b318a73759b8bacc0f";
+  const legacy = "v1:f1402e57dd616fbbe824bc44542f055fc13656ed9a4c44b318a73759b8bacc0f";
+  assert.match(modeMetadataFingerprint, /^[a-f0-9]{12}$/);
+  const historical = "v1:" + createHash("sha256").update(JSON.stringify([
+    `${DEFAULT_PROVIDER_ID}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args,
+    [["HOME", "/home/fixture"], ["Z", "fixture"]],
+  ])).digest("hex");
+  assert.notEqual(historical, legacy);
   assert.equal(await getCatalogCacheKey(input), historical);
   assert.equal(await createCatalogCacheKey()(input), historical);
   assert.equal(await createCatalogCacheKey(DEFAULT_PROVIDER_ID)(input), historical);

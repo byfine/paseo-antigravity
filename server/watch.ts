@@ -1,6 +1,7 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { Activity } from "./activity";
 import { BackgroundTasks } from "./background-tasks";
+import { relayedSubagentToolCallId } from "./vendor";
 
 export interface Limits {
   startup: number;
@@ -426,7 +427,8 @@ export class Watch {
       // Permission requests can be the only frame carrying daemon/launcher input.
       // Retain that safety evidence even if the SDK auto-approves immediately.
       const tool = record(p.toolCall);
-      if (m.method === "session/request_permission" && !s.replay && typeof tool.toolCallId === "string") {
+      if (m.method === "session/request_permission" && !s.replay && typeof tool.toolCallId === "string" &&
+          !relayedSubagentToolCallId.test(tool.toolCallId)) {
         const name = typeof tool.name === "string" ? tool.name :
           (typeof tool.title === "string" && ["run_command", "invoke_subagent", "schedule"].includes(tool.title) ? tool.title : undefined);
         const kind = typeof tool.kind === "string" ? tool.kind : undefined;
@@ -440,6 +442,10 @@ export class Watch {
     if (m.method !== "session/update" || !sid) return;
     const u = record(p.update),
       s = this.session(sid);
+    // Relayed child tools still own approvals above, but are not parent work.
+    // The SDK excludes their rows, so no timeline completion will call finishTool.
+    if (typeof u.toolCallId === "string" && relayedSubagentToolCallId.test(u.toolCallId) &&
+        (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update")) return;
     const priorTool = typeof u.toolCallId === "string" ? s.tools.get(u.toolCallId) : undefined;
     const name = typeof u.name === "string" ? u.name : priorTool?.name ??
       (typeof u.title === "string" && ["run_command", "invoke_subagent", "schedule"].includes(u.title) ? u.title : undefined);

@@ -265,9 +265,11 @@ for (const behavior of ["allow", "deny"] as const)
     } finally { await h.close(); }
   });
 
+for (const scenario of ["wrapped-mcp", "wrapped-meta"])
+for (const replayEnabled of [false, true])
 for (const behavior of ["allow", "deny"] as const)
-  test(`a wrapped native MCP ${behavior} preserves the actual arguments through completion and replay`, { timeout: 15000 }, async () => {
-    const h = await setup({ store: { enabled: false }, scenario: "wrapped-mcp" });
+  test(`${scenario} ${behavior} preserves actual arguments through completion and replay (proxy ${replayEnabled})`, { timeout: 15000 }, async () => {
+    const h = await setup({ store: { enabled: scenario === "wrapped-meta" }, scenario });
     try {
       await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config: h.config() });
       const opened = await h.wait((e) => e.type === "session.opened");
@@ -279,6 +281,8 @@ for (const behavior of ["allow", "deny"] as const)
       assert.equal(permission.request.name, hasMcpIdentity ? "paseo.kill_agent" : "call_mcp_tool");
       assert.deepEqual((permission.request as { mcp?: unknown }).mcp,
         hasMcpIdentity ? { server: "paseo", tool: "kill_agent" } : undefined);
+      assert.deepEqual(permission.request.actions?.map(action => action.id),
+        scenario === "wrapped-meta" ? ["allow", "deny"] : ["always", "allow", "deny"]);
       // The ACP wire input stays native; modern approval cards use the presented detail.
       assert.deepEqual(permission.request.input,
         { ServerName: "paseo", ToolName: "kill_agent", Arguments: { agentId: "a" } });
@@ -301,6 +305,7 @@ for (const behavior of ["allow", "deny"] as const)
       await h.c.send({ type: "session.close", requestId: "close", sessionId: "s" });
       await h.wait((e) => e.type === "session.closed");
       assert.ok(opened.type === "session.opened");
+      h.state!.enabled = replayEnabled;
       const replayFrom = h.rows.length;
       await h.c.send({ type: "session.open", sessionId: "r", requestId: "restore", history: "replay",
         config: h.config(), persistence: opened.persistence });
@@ -734,5 +739,41 @@ for (const store of [undefined, { enabled: false }, { enabled: true }])
       assert.deepEqual((await h.wire()).flatMap((entry) => entry.approval ? [entry.approval] : [])
         .filter((approval) => JSON.stringify(approval).includes("selected")), []);
       assert.deepEqual(h.ran, []);
+    } finally { await h.close(); }
+  });
+
+for (const gate of ["off", "upstream"] as const)
+  test(`double-wrapper safety gate ${gate}: live approvals stay native, only eligible history is restored`, { timeout: 15000 }, async () => {
+    const h = await setup({ store: { enabled: gate === "upstream" },
+      scenario: "load-permission-wrapped-meta", tools: ["kill_agent", "tool_call"] });
+    try {
+      await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config: h.config() });
+      const opened = await h.wait(e => e.type === "session.opened");
+      await h.wait(e => e.type === "session.ready");
+      const from = h.rows.length;
+      await prompt(h);
+      const permission = await h.wait(e => e.type === "session.permission", from);
+      assert.ok(permission.type === "session.permission");
+      assert.equal(permission.request.name, hasMcpIdentity ? "paseo.tool_call" : "call_mcp_tool");
+      assert.equal(permission.request.input?.ToolName, "tool_call");
+      assert.deepEqual(permission.request.actions?.map(a => a.id), ["always", "allow", "deny"]);
+      await h.c.send({ type: "session.permission", sessionId: "s", permissionId: permission.request.id,
+        response: { behavior: "deny", selectedActionId: "deny" } });
+      await h.wait(e => e.type === "session.turn" && e.state === "completed", from);
+      assert.equal(h.ran.length, 0);
+      await h.c.send({ type: "session.close", requestId: "close", sessionId: "s" });
+      await h.wait(e => e.type === "session.closed");
+      assert.ok(opened.type === "session.opened");
+      const replayFrom = h.rows.length;
+      await h.c.send({ type: "session.open", sessionId: "r", requestId: "restore", history: "replay",
+        config: h.config(), persistence: opened.persistence });
+      const restored = await h.wait(e => e.type === "session.permission" && e.sessionId === "r", replayFrom);
+      assert.ok(restored.type === "session.permission");
+      assert.equal(restored.request.name, hasMcpIdentity ? "paseo.tool_call" : "call_mcp_tool");
+      assert.equal(restored.request.input?.ToolName, "tool_call", "a replay approval is still a live permission");
+      assert.deepEqual(restored.request.actions?.map(a => a.id), ["always", "allow", "deny"]);
+      const row = h.rows.slice(replayFrom).find(e => e.type === "timeline.item" && e.item.type === "tool_call");
+      assert.ok(row?.type === "timeline.item" && row.item.type === "tool_call");
+      assert.equal(row.item.name, gate === "off" ? "paseo.kill_agent" : "paseo.tool_call");
     } finally { await h.close(); }
   });

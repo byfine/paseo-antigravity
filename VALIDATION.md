@@ -1,5 +1,22 @@
 # Better Paseo Antigravity validation
 
+## 0.11.0 release: upstream provider parity and `agy >= 1.5.26` MCP lazy-proxy unwrapping
+
+- Aligns provider capabilities with Paseo's built-in Antigravity provider while preserving Better Paseo Antigravity's stability hardening, opt-in Full access (`autoAcceptMode.default: false`), `--disable-telemetry`, automatic plan-quota refresh (`server/usage.ts` unchanged), and `requirements.paseo: ">=0.17.3"`:
+  - Decorates native modes (`default`, `plan`, `accept-edits`, `auto`) and `full-access` with `permissionTier`, `icon`, and `isUnattended` metadata in `discover` and `config`, folding the 12-character SHA-256 metadata fingerprint into `getCatalogCacheKey` so hosts automatically invalidate stale catalogs on upgrade.
+  - Filters UUID-prefixed relayed subagent tool calls (`<uuid>:<call-id>`) via `includeToolCall`, and mirrors that boundary in `server/watch.ts` so relayed approvals retain recovery-gate blocking and Stop deadlines without leaking child tool rows into parent `openTools`, turn result counters, or trailing-text state.
+  - Adds `turnEnd` classification for `agy` internal executor failures framed as normal `end_turn` text (`agent executor error:` / `failed to construct executor:`), leaving ordinary text, quotes, and non-`end_turn` stops untouched.
+  - Extends `server/meta-tool-calls.ts` to unwrap double-wrapped `agy >= 1.5.26` calls (`call_mcp_tool` wrapping `paseo.tool_call`), including transport-normalized `rawInput: null` sparse approvals, lasting-option stripping (`allow_once` / `reject_once` only), malformed-input safety, and history replay; updates bilingual settings copy, listing docs, and `scripts/live-mcp-proxy.ts`.
+  - Includes `92fbd5d` (`fix(watch): keep cancel-request timeout reason after cancel write on SDK >=0.20`).
+- macOS release-source verification (`2026-12-10`, `agy 1.5.28`, Paseo `0.20.2` host):
+  - `npm run typecheck` and `git diff --check` passed.
+  - `npm test` (SDK `0.17.3`): 785 passed / 10 Windows-only skipped / 0 failed.
+  - `npm run test:current` (SDK `0.20.3`): 820 passed / 10 Windows-only skipped / 0 failed.
+  - Live `agy 1.5.28` verification via `scripts/live-mcp-proxy.ts --confirm-live --resume` (54-tool stand-in Paseo server, `gemini-4-neon`, `default` mode):
+    - SDK `0.20.3`: both `proxy: off` and `proxy: on` (including `setting: on` and `setting: off` `session/load` replays) passed with `problems: []`; approvals, timeline rows, and both replays restored `paseo.live_direct_large` and `paseo.live_tool_07` with `{"text":"ok"}`.
+    - SDK `0.17.3`: `proxy: off` passed with `problems: []`; `proxy: on` restored `paseo.live_tool_07` and `{"text":"ok"}` across approval, timeline, and both replays (two native `read_file` schema reads triggered by `agy 1.5.28` were flagged by the script's strict `paseo.*`-only timeline check).
+- Scope limits: local Paseo daemon plugin reload, desktop/mobile visual verification, and interactive Windows UI acceptance were not performed during this release.
+
 ## 0.10.1 release: MCP tool identity and wrapped-call presentation
 
 - Follow upstream Paseo [#12492](https://github.com/getpaseo/paseo/pull/12492): preserve SDK-provided MCP identity; otherwise identify configured servers from `mcp__server__tool`, `mcp_server_tool`, or `server.tool` only when unambiguous. Retain the existing `paseo` history fallback. Native `call_mcp_tool` wrappers present `ServerName`, `ToolName`, and actual `Arguments` as a tool rather than a shell card, without changing the source input or tool execution.

@@ -45,13 +45,15 @@ Live-update semantics:
 
 ### Plugin settings: Paseo MCP lazy proxy
 
-An opt-in workaround, off by default, for `agy acp` loading every session-injected MCP tool eagerly and silently dropping the largest ones once the shared tool budget is exceeded ([antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)). Settings are stored per daemon host (`mcp-lazy-proxy`) and are read only when a session is created or reconnected; an open session keeps its tool list.
+agy >= 1.5.26 already lazy-loads client MCP tools through native `call_mcp_tool`, so this proxy is usually unnecessary on those versions. If enabled, it supports double-wrapper unwrapping for approvals, timeline rows and replay, but adds an extra `tool_search` round trip.
+
+An opt-in workaround, off by default, for older versions of `agy acp` loading every session-injected MCP tool eagerly and silently dropping the largest ones once the shared tool budget is exceeded ([antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)). Settings are stored per daemon host (`mcp-lazy-proxy`) and are read only when a session is created or reconnected; an open session keeps its tool list.
 
 - Only the `paseo` MCP server that Paseo itself injects is proxied. Other MCP servers pass through unchanged.
 - A short, editable list of tools stays listed under their own names (by default eight Paseo orchestration tools; tools from other plugins are never assumed). Every other tool is reached through `tool_search` and `tool_call`.
 - Outside Full access, proxied calls require individual approval and are shown as the real `paseo.<tool>` with exactly the arguments that will be forwarded, in the approval card, the timeline and history replay. A `tool_call` approval never offers a lasting option, and an approved call is never redirected to a different tool.
 - The proxy runs inside the plugin process, one loopback listener per session with a random secret, and closes with that session. It forwards each call once and never retries.
-- Reaching a deferred tool costs an extra `tool_search` round trip. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers. Turn it off once upstream fixes the issue.
+- Reaching a deferred tool costs an extra `tool_search` round trip. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers. Usually leave it off on agy >= 1.5.26.
 
 ### Three recovery gates
 

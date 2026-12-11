@@ -26,7 +26,10 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
  */
 export class MetaToolCalls {
   private targets = new Map<string, string>();
-  clear() { this.targets.clear(); }
+  // Separate from the legacy wire form. Keep the restored wrapper for sparse updates
+  // (including approvals), without ever substituting it for newly supplied bad input.
+  private wrapped = new Map<string, { target?: string; input?: Record<string, unknown> }>();
+  clear() { this.targets.clear(); this.wrapped.clear(); }
 
   map(
     frame: AcpStreamMessage,
@@ -43,7 +46,13 @@ export class MetaToolCalls {
     if (!permission && !["tool_call", "tool_call_update"].includes(String(call.sessionUpdate)))
       return frame;
     const key = JSON.stringify([params.sessionId, call.toolCallId]);
-    if (call.name !== META_CALL && !(call.name === undefined && this.targets.has(key))) return frame;
+    const input = record(call.rawInput);
+    const previous = this.wrapped.get(key);
+    const wrapped = (call.name === "call_mcp_tool" || (call.name === undefined && previous !== undefined)) &&
+      ((input?.ServerName === "paseo" && input.ToolName === TOOL_CALL) ||
+        // Transport normalizes omitted approval input to null; both are sparse.
+        (previous !== undefined && call.rawInput == null));
+    if (!wrapped && call.name !== META_CALL && !(call.name === undefined && this.targets.has(key))) return frame;
     if (!restore(params.sessionId, permission)) return frame;
     const options = permission && Array.isArray(params.options)
       // A lasting grant or denial on the meta-tool would cover every tool behind it.
@@ -51,7 +60,25 @@ export class MetaToolCalls {
           ["allow_once", "reject_once"].includes(String(record(option)?.kind))) }
       : {};
 
-    const input = record(call.rawInput);
+    if (wrapped) {
+      const parsed = input ? parseCall(input.Arguments) : undefined;
+      const restored = parsed && !("error" in parsed)
+        ? { target: parsed.name, input: { ServerName: "paseo", ToolName: parsed.name, Arguments: parsed.arguments } }
+        : input ? {} : previous ?? {};
+      // Remember the shape even on a malformed call so sparse approval frames
+      // cannot regain lasting grants. Bad arguments never inherit an old target.
+      this.wrapped.set(key, restored);
+      const next: Record<string, unknown> = { ...call };
+      if (restored.target !== undefined) {
+        next.name = "call_mcp_tool";
+        next.rawInput = restored.input;
+        if (call.args !== undefined) next.args = restored.input;
+        if (typeof call.title === "string")
+          next.title = call.title.replace(/\btool_call\b/g, () => restored.target!);
+      }
+      return { ...message, params: { ...params, [field]: next, ...options } } as AcpStreamMessage;
+    }
+
     const parsed = input ? parseCall(input) : undefined;
     let target = input ? undefined : this.targets.get(key);
     if (parsed && !("error" in parsed)) this.targets.set(key, (target = parsed.name));

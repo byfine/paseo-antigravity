@@ -138,7 +138,7 @@ paseo plugin update better-paseo-antigravity
    - **Silence detection timeout (seconds)** (default: **300**, range **10–3600**): Shown when enabled. Counts only eligible silence with no foreground tools, approvals, replay, or observed unfinished background jobs. Increase further (e.g. `450–600`) for longer Extra High thinking turns.
    - **Maximum continuation retries** (default: **3**, range **0–10**): Shown when enabled. Permits up to this many deduplicated continuations per user round with exponential backoff (`2s -> 4s -> 8s`) while safety gates hold. Set to `0` to auto-cancel without continuing.
    - **Apply parameters**: Changes are stored per daemon host and apply immediately to active and new sessions without reloading the plugin, with explicit **Save changes**, **Reset defaults (300s / 3)**, and cross-client conflict reload.
-   - **Proxy the injected Paseo MCP tools** (default: **Off**): An opt-in workaround for `agy acp` silently dropping the largest session-injected MCP tools. See [Paseo MCP Lazy Proxy](#paseo-mcp-lazy-proxy-opt-in).
+   - **Proxy the injected Paseo MCP tools** (default: **Off**): Usually unnecessary on agy >= 1.5.26, which natively lazy-loads client MCP tools; retained for older versions that silently drop large session-injected tools. See [Paseo MCP Lazy Proxy](#paseo-mcp-lazy-proxy-opt-in).
    - **Directly listed tools**: Shown when the proxy is enabled. Tool names separated by commas or spaces (up to 32) that stay listed under their own names; the default is eight Paseo orchestration tools. Tools contributed by other plugins are never assumed, so add them here yourself. Applies to sessions created or reconnected afterwards; an open session keeps its tool list.
 
 ## Optional custom provider
@@ -181,7 +181,9 @@ Starting in `v0.7.0`, plan-quota reporting is restored under **Host → Usage �
 
 ## Paseo MCP Lazy Proxy (opt-in)
 
-`agy acp` loads every MCP tool it receives through ACP `session/new` / `session/load` eagerly, and once the shared tool budget is exceeded it silently drops the largest schemas instead of deferring them ([google-antigravity/antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530), still reproducible on `agy 1.5.20`). With Paseo's injected `paseo` server (50+ tools, about 35 KB of schema) a session can lose tools such as `create_agent` without any error.
+agy >= 1.5.26 already lazy-loads client MCP tools through native `call_mcp_tool`; these versions usually do not need this proxy. If enabled, the proxy supports double-wrapper unwrapping in approvals, timeline rows and session/load replay, but still adds an extra `tool_search` round trip.
+
+Older `agy acp` versions load every MCP tool they receive through ACP `session/new` / `session/load` eagerly, and once the shared tool budget is exceeded they silently drop the largest schemas instead of deferring them ([google-antigravity/antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530), still reproducible on `agy 1.5.20`). With Paseo's injected `paseo` server (50+ tools, about 35 KB of schema) a session can lose tools such as `create_agent` without any error.
 
 The lazy proxy is a temporary compatibility layer for that defect. It is off by default and meant to be turned off again once upstream fixes it. When enabled, sessions created or reconnected afterwards get:
 

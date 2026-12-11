@@ -32,6 +32,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { provider } from "../server/provider";
+import { paseoApproval } from "./live-mcp-identity";
 import { createMcpProxy, paseoUpstream } from "../server/mcp-proxy";
 import { expose, TOOL_CALL, TOOL_SEARCH, type Exposure, type McpTool } from "../server/mcp-tools";
 import type {
@@ -177,7 +178,7 @@ async function run(enabled: boolean) {
   const exposures: Array<Omit<Exposure, "tools">> = [];
   // How many proxies really started: the setting alone does not prove a session has one.
   let proxiesStarted = 0;
-  const targets = new Map([directTool, deferredTool].map((name) => [`mcp_paseo_${name}`, 0]));
+  const targets = new Map([directTool, deferredTool].map((name) => [`paseo.${name}`, 0]));
   const problems: string[] = [];
   try {
     c = await provider({
@@ -203,11 +204,14 @@ async function run(enabled: boolean) {
           actions: (e.request.actions ?? []).map((action) => `${action.id}:${action.behavior}`) });
         // Approve only what this check asked for: each tool once, with the expected
         // arguments (agy's toolSummary aside). A model that strays is denied.
-        const { toolSummary: _summary, ...input } = e.request.input ?? {};
-        const asked = targets.get(e.request.name);
-        const wanted = e.request.name === `mcp_paseo_${TOOL_SEARCH}` ||
+        // agy <=1.5.25 uses mcp_paseo_*; newer agy uses call_mcp_tool.
+        // SDK 0.20.3 also presents the qualified paseo.* name with wrapper input.
+        const normalized = paseoApproval(e.request.name, e.request.input);
+        const input = normalized?.input;
+        const asked = normalized && targets.get(normalized.name);
+        const wanted = normalized?.name === `paseo.${TOOL_SEARCH}` ||
           (asked === 0 && JSON.stringify(input) === expectedArgs);
-        if (asked !== undefined) targets.set(e.request.name, asked + 1);
+        if (normalized && asked !== undefined) targets.set(normalized.name, asked + 1);
         if (!wanted) problems.push(`unexpected approval request: ${e.request.name} ${JSON.stringify(input)}`);
         const allow = wanted ? (e.request.actions ?? []).find((action) => action.behavior === "allow") : undefined;
         void c!.send({ type: "session.permission", sessionId: e.sessionId, permissionId: e.request.id,
@@ -238,7 +242,8 @@ async function run(enabled: boolean) {
       input: { type: "message", content: [{ type: "text", text:
         `This is an automated tool connectivity check. Call the Paseo tool ${directTool} once with ${args}. ` +
         `Then call the Paseo tool ${deferredTool} once with ${args}. If a tool is not directly available, find it with ` +
-        `${TOOL_SEARCH} and run it with ${TOOL_CALL}. Use no other tools. Finally reply with one line: "done", ` +
+        `Paseo ${TOOL_SEARCH} and run it with Paseo ${TOOL_CALL}. On agy >=1.5.26, use the native ` +
+        `call_mcp_tool wrapper for Paseo calls (ServerName: "paseo"). Use no unrelated tools. Finally reply with one line: "done", ` +
         `or "missing: <tool names>" for any tool you could not call.` }] } } });
     const turn = await wait((e): e is Extract<ProviderEvent, { type: "session.turn" }> =>
       e.type === "session.turn" && e.state !== "started", from, 300000);

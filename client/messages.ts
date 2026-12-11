@@ -51,7 +51,7 @@ export const messages = defineTranslations({
       mcpSectionTitle: "Paseo MCP lazy proxy",
       mcpEnableLabel: "Proxy the injected Paseo MCP tools",
       mcpEnableHint:
-        "Off by default. A workaround for agy acp loading every session-injected MCP tool eagerly and silently dropping the largest ones once the shared tool budget is exceeded (antigravity-cli issue #1530). When on, only the tools named below stay listed directly; every other Paseo tool is reached through tool_search and tool_call. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers.",
+        "Off by default. agy >= 1.5.26 already lazy-loads client MCP tools through native call_mcp_tool, so this proxy is usually unnecessary on those versions. It remains a workaround for older agy versions silently dropping large session-injected MCP tools (antigravity-cli issue #1530). When on, only the tools named below stay listed directly; every other Paseo tool is reached through tool_search and tool_call. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers.",
       mcpDirectLabel: "Directly listed tools",
       mcpDirectHint:
         "Tool names separated by commas or spaces, up to {{max}}. Names a session does not have are skipped, and names that do not fit the direct size budget are deferred. Tools contributed by other plugins are never assumed: add them here to list them directly.",
@@ -64,7 +64,7 @@ export const messages = defineTranslations({
       mcpEnabledToast: "Paseo MCP lazy proxy enabled for new sessions.",
       mcpDisabledToast: "Paseo MCP lazy proxy disabled for new sessions.",
       mcpFooterNote:
-        "Stored on the selected daemon host. Only the Paseo MCP server that Paseo itself injects is proxied; other MCP servers pass through unchanged. Every proxied call is still approved one at a time and shown with its real tool name and arguments, and a call through tool_call never offers a lasting approval. Reaching a deferred tool costs an extra tool_search round trip. Turn this off once the upstream issue is fixed.",
+        "Stored on the selected daemon host. Only the Paseo MCP server that Paseo itself injects is proxied; other MCP servers pass through unchanged. Every proxied call is still approved one at a time and shown with its real tool name and arguments, and a call through tool_call never offers a lasting approval. Reaching a deferred tool costs an extra tool_search round trip. Compatible with the native lazy loader in agy >= 1.5.26 through double-wrapper unwrapping, but still adds that extra round trip; usually leave it off on those versions.",
       mcpErrName: "\"{{name}}\" is not a valid tool name. Use letters, digits, underscores, dots and hyphens, up to 128 characters.",
       mcpErrCount: "At most {{max}} tools can be listed directly.",
     },
@@ -116,7 +116,7 @@ export const messages = defineTranslations({
       mcpSectionTitle: "Paseo MCP 延迟代理",
       mcpEnableLabel: "代理注入的 Paseo MCP 工具",
       mcpEnableHint:
-        "默认关闭。用于缓解 agy acp 把会话注入的 MCP 工具全部即时加载、超出共享工具预算后静默丢弃体积最大工具的问题（antigravity-cli issue #1530）。开启后只有下方名单里的工具保持直接列出，其余 Paseo 工具通过 tool_search 和 tool_call 访问。这能显著降低工具被丢弃的风险，但无法保证完全避免，因为预算与技能、插件及其他 MCP 服务器共享。",
+        "默认关闭。agy >= 1.5.26 已默认通过原生 call_mcp_tool 延迟加载客户端 MCP 工具，使用这些版本通常无需开启本代理；旧版 agy 静默丢弃大型会话注入工具的问题仍可通过本代理缓解（antigravity-cli issue #1530）。开启后只有下方名单里的工具保持直接列出，其余 Paseo 工具通过 tool_search 和 tool_call 访问。这能显著降低工具被丢弃的风险，但无法保证完全避免，因为预算与技能、插件及其他 MCP 服务器共享。",
       mcpDirectLabel: "直接列出的工具",
       mcpDirectHint:
         "工具名用逗号或空格分隔，最多 {{max}} 个。会话里不存在的名字会被跳过，超出直出体积预算的会转为延迟访问。其他插件贡献的工具不会被默认列入，需要直接列出时请自行添加到这里。",
@@ -128,7 +128,7 @@ export const messages = defineTranslations({
       mcpEnabledToast: "已开启 Paseo MCP 延迟代理，对新会话生效。",
       mcpDisabledToast: "已关闭 Paseo MCP 延迟代理，对新会话生效。",
       mcpFooterNote:
-        "配置保存在当前守护进程主机。只代理 Paseo 自己注入的 Paseo MCP 服务器，其他 MCP 服务器原样透传。每次经代理的调用仍会逐次审批，并显示真实的工具名和参数；经 tool_call 的调用不提供长期授权选项。访问延迟工具会多一次 tool_search 往返。上游问题修复后请关闭此项。",
+        "配置保存在当前守护进程主机。只代理 Paseo 自己注入的 Paseo MCP 服务器，其他 MCP 服务器原样透传。每次经代理的调用仍会逐次审批，并显示真实的工具名和参数；经 tool_call 的调用不提供长期授权选项。访问延迟工具会多一次 tool_search 往返。已兼容 agy >= 1.5.26 原生延迟加载的双层解包，但仍会增加这一次往返；使用这些版本通常保持关闭即可。",
       mcpErrName: "“{{name}}”不是有效的工具名，只能使用字母、数字、下划线、点和连字符，最多 128 个字符。",
       mcpErrCount: "最多只能直接列出 {{max}} 个工具。",
     },

@@ -1,13 +1,13 @@
 {
   "name": "better-paseo-antigravity",
   "private": true,
-  "version": "0.10.1",
+  "version": "0.11.0",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "node --import tsx --import ./tests/windows-helper.setup.ts --test tests/*.test.ts",
     "test:questions": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test tests/elicitation*.integration.ts tests/stop-pressure.test.ts",
-    "test:current": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test tests/*.test.ts tests/elicitation*.integration.ts",
+    "test:current": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test tests/*.test.ts tests/elicitation*.integration.ts tests/sdk-current/*.integration.ts",
     "test:live": "node --import tsx scripts/live.ts",
     "test:live:mcp-proxy": "node --import tsx scripts/live-mcp-proxy.ts"
   },
