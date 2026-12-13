@@ -1,4 +1,8 @@
 import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import type {
   PluginServerContext,
@@ -16,7 +20,20 @@ import {
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
 
-test("contribute registers shared host settings, usage, and default plus opt-in ACP providers", async () => {
+test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "antigravity-home-"));
+  const previous = process.env.PASEO_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  process.env.PASEO_HOME = home;
+  const names = ["alpha", "build-bot", "demo-1", "lab", "qa", "research", "work-42"];
+  const ids = names.map(name => "better-paseo-antigravity-" + name);
+  writeFileSync(join(home, "config.json"), JSON.stringify({
+    agents: { providers: Object.fromEntries(ids.map(id => [id, { label: "Host override" }])) },
+  }));
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
@@ -81,7 +98,7 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
     ],
   );
 
-  assert.equal(providers.length, 2);
+  assert.equal(providers.length, 1 + ids.length);
   const registration = providers[0]!;
   assert.equal(registration.id, "better-paseo-antigravity");
   assert.equal(registration.label, "Better Paseo Antigravity");
@@ -90,47 +107,63 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
   assert.equal(typeof registration.status, "function");
   assert.equal(typeof registration.getCatalogCacheKey, "function");
   assert.equal("requiresConfiguration" in registration, false);
-  const custom = providers[1]!;
-  assert.equal(custom.id, "better-paseo-antigravity-custom");
-  assert.equal(custom.label, "Better Paseo Antigravity (Custom)");
-  assert.equal(custom.requiresConfiguration, true);
-  assert.match(custom.description!, /Optional second Antigravity provider/);
-  assert.deepEqual(custom.command, registration.command);
-  assert.equal(typeof custom.connect, "function");
-  assert.equal(typeof custom.status, "function");
-  assert.equal(typeof custom.getCatalogCacheKey, "function");
+  for (const [index, expectedId] of ids.entries()) {
+    const custom = providers[index + 1]!;
+    assert.equal(custom.id, expectedId);
+    assert.equal(custom.label, `Better Paseo Antigravity (${names[index]})`);
+    assert.equal(custom.requiresConfiguration, true);
+    assert.deepEqual(custom.command, registration.command);
+    assert.equal(typeof custom.connect, "function");
+    assert.equal(typeof custom.status, "function");
+    assert.equal(typeof custom.getCatalogCacheKey, "function");
+  }
 
-  assert.equal(usageSources.length, 1);
+  assert.equal(usageSources.length, providers.length);
   const usageSource = usageSources[0]!;
-  assert.equal(usageSource.id, "better-paseo-antigravity");
-  assert.equal(usageSource.label, "Better Paseo Antigravity");
-  assert.equal(usageSource.provider, "better-paseo-antigravity");
-  assert.deepEqual(usageSource.providers, [registration.id, custom.id]);
-
-  // Enabled by default -> discovers launch; toggling usage-quota off disables discovery immediately.
-  const launch = { command: process.execPath, args: ["acp"], env: {} };
+  const fixture = fileURLToPath(new URL("./fixture.mjs", import.meta.url));
+  const launch = { command: process.execPath, args: [fixture, "acp"], env: {} };
   const initialAccounts = await usageSource.discover({ kind: "global", launch });
   assert.equal(initialAccounts.length, 1);
-  for (const { id } of providers) {
-    // Same account/launch deduplicates across global and both session providers.
-    assert.deepEqual(
-      await usageSource.discover({ kind: "session", provider: id, env: {}, launch }),
-      initialAccounts,
-    );
+  for (const [index, source] of usageSources.entries()) {
+    const { id, label } = providers[index]!;
+    assert.equal(source.id, id);
+    assert.equal(source.label, label);
+    assert.equal(source.provider, id);
+    assert.deepEqual(source.providers, [id]);
+    assert.deepEqual(await source.discover({ kind: "global", launch }), index ? [] : initialAccounts);
+    assert.deepEqual(await source.discover({ kind: "session", provider: "other", env: {}, launch }), []);
   }
-  assert.deepEqual(
-    await usageSource.discover({ kind: "session", provider: "other", env: {}, launch }),
-    [],
-  );
+
+  // Reproduce Paseo's publishUsageSources boundary, not direct discovery with
+  // a launch handed to every source. Exactly one source must own each session.
+  for (const { id } of providers) {
+    const reports = await Promise.all(usageSources.map(async source => {
+      const accounts = await source.discover({
+        kind: "session", provider: id, env: {},
+        ...(source.provider === id ? { launch } : {}),
+      });
+      return accounts.map(account => ({ source, account }));
+    }));
+    const matches = reports.flat();
+    assert.equal(matches.length, 1);
+    const { source, account } = matches[0]!;
+    assert.equal(source.id, id);
+    assert.equal((await source.fetch(account.input)).status, "available");
+  }
+  const other = usageSources[1]!;
+  const [custom] = await other.discover({
+    kind: "session", provider: other.provider!, env: { ANTIGRAVITY_HOME: home }, launch,
+  });
+  await assert.rejects(usageSource.fetch(custom!.input), /launch no longer exists/);
   emitUsageState!({ status: "ready", revision: "rev-2", values: { enabled: false } });
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
-  for (const { id } of providers) {
+  for (const source of usageSources) {
+    assert.equal((await source.fetch(initialAccounts[0]!.input)).status, "unavailable");
     assert.deepEqual(
-      await usageSource.discover({ kind: "session", provider: id, env: {}, launch }),
+      await source.discover({ kind: "session", provider: source.provider!, env: {}, launch }),
       [],
     );
   }
-  assert.equal((await usageSource.fetch(initialAccounts[0]!.input)).status, "unavailable");
   // Re-enabling advances input generation so host caches do not reuse disabled-state entries.
   emitUsageState!({ status: "ready", revision: "rev-3", values: { enabled: true } });
   const reenabledAccounts = await usageSource.discover({ kind: "global", launch });
@@ -143,4 +176,7 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
   assert.equal(unsubscribed, 3);
   // Disposed usage source never discovers or fetches.
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
+  for (const source of usageSources) {
+    assert.deepEqual(await source.discover({ kind: "session", provider: source.provider!, env: {}, launch }), []);
+  }
 });

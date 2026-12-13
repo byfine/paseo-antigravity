@@ -80,33 +80,39 @@ Host/UI dismissal after a restored-approval Stop timeout remains unverified.
 
 Plan-quota reporting is restored in `v0.7.0` following Google's December 1, 2026 Antigravity Terms of Service update explicitly permitting unmodified official CLI headless mode (`agy -p /usage --output-format json`). It appears in Host → Usage → Plan usage by default on a clean install (cached for 5 minutes by Paseo, bounded 18-second timeout with POSIX process-group `SIGTERM` → `SIGKILL` cleanup, zero saved conversations created; API key sign-ins degrade to `no_quota`) and can be toggled in plugin settings (`usage-quota`). Disabling cancels in-flight queries, stops new CLI calls, and omits the source from subsequent discovery (previously cached Paseo reports may persist until refreshed or the 5-minute TTL expires; re-enabling advances the input generation to bypass disabled-state cache entries). Corrupt or unreadable `usage-quota` settings fail closed and never execute `agy -p /usage`. Custom ACP `--app-data-dir` / `--gemini-dir` / `--cli_dir_name` configurations fail safely rather than querying the default account.
 
-## Optional custom provider
+## Optional custom providers
 
-The plugin also registers `better-paseo-antigravity-custom`, hidden unless that ID is configured under `agents.providers` in `~/.paseo/config.json`. It keeps the default `better-paseo-antigravity` provider unchanged while offering a second entry for a custom CLI wrapper, shared-brain ACP proxy, or secondary account/profile.
+Add as many entries as needed under `agents.providers` using `better-paseo-antigravity-<name>`. Start the name with a lowercase ASCII letter or digit and use only lowercase ASCII letters, digits and hyphens. No numbered slots are required. Reserve this prefix for this plugin. The main provider remains `better-paseo-antigravity`.
 
-Merge an entry like this into your existing configuration (use your own absolute paths):
+At startup or plugin reload the server reads and parses `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) locally. Discovery uses only provider IDs, `enabled` and `extends`; it does not persist, log or transmit the file contents. Paseo still resolves commands and environments. If the file is missing, unreadable or invalid JSON, the plugin registers only its main provider.
+
+Merge entries like these into your existing configuration (use your own absolute paths):
 
 ```json
 {
   "agents": {
     "providers": {
-      "better-paseo-antigravity-custom": {
+      "better-paseo-antigravity-work": {
         "label": "Antigravity · Shared brain",
         "command": ["/absolute/path/to/agy-wrapper", "acp", "--disable-telemetry"],
         "env": {
           "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
         }
+      },
+      "better-paseo-antigravity-research": {
+        "label": "Antigravity · Research",
+        "command": ["/absolute/path/to/wanda", "-p", "research", "acp-proxy", "acp", "--disable-telemetry", "--process-per-session"]
       }
     }
   }
 }
 ```
 
-Do not add `extends: "acp"`: this is an override of the plugin's registered provider, not a separate generic ACP provider. `label` changes its display name; `command` replaces the entire launch command; `env` supplies wrapper/profile configuration. Run `paseo reload` after editing; changes apply to future launches. Remove this entry and reload to hide it again.
+Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. A renamed ID is a new provider identity.
 
-Both entries use exactly the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A second provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 
-The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Global usage discovery still uses the main provider; session usage supports both providers and retains account deduplication, the shared off switch, and the custom ACP data-directory guard. Wrappers that cannot serve usage can use the shared Plan quota usage toggle to disable queries for both entries.
+The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Each provider owns a separate usage source and launch cache. Global discovery queries only the main provider. Custom providers report quota when Paseo supplies their session launch, never falling back to the main account when it is absent. The same login may appear and be queried separately under different providers. The custom ACP data-directory guard applies to each source. If a wrapper cannot serve usage, the shared Plan quota toggle disables queries for all entries.
 
 ## Privacy and boundaries
 

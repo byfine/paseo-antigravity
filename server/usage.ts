@@ -12,7 +12,7 @@ import {
   type UsageSourceRegistration,
 } from "@getpaseo/plugin/server/usage";
 import { stopProcessGroup } from "./process-group";
-import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID } from "./provider";
+import { DEFAULT_PROVIDER_ID } from "./provider-config";
 import type { UsageSettingsSnapshot, UsageSettingsStore } from "./settings-store";
 
 const DEFAULT_TIMEOUT_MS = 18_000;
@@ -481,23 +481,25 @@ export class Usage {
     });
   }
 
-  registration(): UsageSourceRegistration {
+  registration(
+    { id, label } = { id: DEFAULT_PROVIDER_ID, label: "Better Paseo Antigravity" },
+  ): UsageSourceRegistration {
     return {
-      id: DEFAULT_PROVIDER_ID,
-      label: "Better Paseo Antigravity",
+      id,
+      label,
       icon: "icon.svg",
       input,
-      provider: DEFAULT_PROVIDER_ID,
-      providers: [DEFAULT_PROVIDER_ID, CUSTOM_PROVIDER_ID],
+      provider: id,
+      providers: [id],
       discover: async (scope) => {
+        // Only the owning source receives a session launch. Never probe every
+        // configured wrapper during host-wide discovery.
+        if (!scope.launch || (scope.kind === "global" ? id !== DEFAULT_PROVIDER_ID : scope.provider !== id))
+          return [];
         await this.ensureSettingsLoaded();
         // Synchronous snapshot read after the final await: zero microtask gap before return.
         const snapshot = this.currentSnapshotSync();
         if (!snapshot || !isAllowedSnapshot(snapshot)) return [];
-        if (scope.kind === "session" &&
-            scope.provider !== DEFAULT_PROVIDER_ID && scope.provider !== CUSTOM_PROVIDER_ID)
-          return [];
-        if (!scope.launch) return [];
         const launch = {
           ...scope.launch,
           env: {

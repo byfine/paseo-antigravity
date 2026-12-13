@@ -141,33 +141,39 @@ paseo plugin update better-paseo-antigravity
    - **Proxy the injected Paseo MCP tools** (default: **Off**): Usually unnecessary on agy >= 1.5.26, which natively lazy-loads client MCP tools; retained for older versions that silently drop large session-injected tools. See [Paseo MCP Lazy Proxy](#paseo-mcp-lazy-proxy-opt-in).
    - **Directly listed tools**: Shown when the proxy is enabled. Tool names separated by commas or spaces (up to 32) that stay listed under their own names; the default is eight Paseo orchestration tools. Tools contributed by other plugins are never assumed, so add them here yourself. Applies to sessions created or reconnected afterwards; an open session keeps its tool list.
 
-## Optional custom provider
+## Optional custom providers
 
-The plugin also registers `better-paseo-antigravity-custom`, hidden unless that ID is configured under `agents.providers` in `~/.paseo/config.json`. It keeps the default `better-paseo-antigravity` provider unchanged while offering a second entry for a custom CLI wrapper, shared-brain ACP proxy, or secondary account/profile.
+Add as many entries as needed under `agents.providers` using `better-paseo-antigravity-<name>`. Start the name with a lowercase ASCII letter or digit and use only lowercase ASCII letters, digits and hyphens. No numbered slots are required. Reserve this prefix for this plugin. The main provider remains `better-paseo-antigravity`.
 
-Merge an entry like this into your existing configuration (use your own absolute paths):
+At startup or plugin reload the server reads and parses `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) locally. Discovery uses only provider IDs, `enabled` and `extends`; it does not persist, log or transmit the file contents. Paseo still resolves commands and environments. If the file is missing, unreadable or invalid JSON, the plugin registers only its main provider.
+
+Merge entries like these into your existing configuration (use your own absolute paths):
 
 ```json
 {
   "agents": {
     "providers": {
-      "better-paseo-antigravity-custom": {
+      "better-paseo-antigravity-work": {
         "label": "Antigravity · Shared brain",
         "command": ["/absolute/path/to/agy-wrapper", "acp", "--disable-telemetry"],
         "env": {
           "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
         }
+      },
+      "better-paseo-antigravity-research": {
+        "label": "Antigravity · Research",
+        "command": ["/absolute/path/to/wanda", "-p", "research", "acp-proxy", "acp", "--disable-telemetry", "--process-per-session"]
       }
     }
   }
 }
 ```
 
-Do not add `extends: "acp"`: this is an override of the plugin's registered provider, not a separate generic ACP provider. `label` changes its display name; `command` replaces the entire launch command; `env` supplies wrapper/profile configuration. Run `paseo reload` after editing; changes apply to future launches. Remove this entry and reload to hide it again.
+Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. A renamed ID is a new provider identity.
 
-Both entries use exactly the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A second provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 
-The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Global usage discovery still uses the main provider; session usage supports both providers and retains account deduplication, the shared off switch, and the custom ACP data-directory guard. Wrappers that cannot serve usage can use the shared Plan quota usage toggle to disable queries for both entries.
+The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Each provider owns a separate usage source and launch cache. Global discovery queries only the main provider. Custom providers report quota when Paseo supplies their session launch, never falling back to the main account when it is absent. The same login may appear and be queried separately under different providers. The custom ACP data-directory guard applies to each source. If a wrapper cannot serve usage, the shared Plan quota toggle disables queries for all entries.
 
 ## Plan-Quota Usage & Terms of Service (`v0.7.0`)
 
@@ -208,6 +214,7 @@ Costs and limits:
 ## Known Boundaries
 
 - Earlier than `agy 1.5.15` is unsupported; provider status and each new connection check the minimum version. `1.5.16` is recommended for its upstream subagent approval/question forwarding fix, but is not required.
+- The provider sends `antigravity.systemPrompt.append` only on `session/new` because `agy` persists it and stacks repeated appends on `session/load`. Resumed or externally imported sessions keep their persisted prompt; later `daemon.appendSystemPrompt` or prompt-plugin changes apply only to new sessions.
 - Full access is an SDK auto-approval mode backed by native default, not native Auto. Ambiguous allow options (including repeated allow_always kinds) fall back to manual approval. Ordinary tool permission replies do not provide a general free-text answer channel; concurrent tool approvals sharing a toolCallId may collide. Steering is available only in SDK-deferred turns, not necessarily while a native background prompt remains open.
 - On Paseo `>=0.18.2`, the host ACP SDK maps supported `elicitation/create` forms to native question cards (single-select, multi-select and free text), including in Full access mode, which never auto-answers them. The plugin protects pending session-scoped forms from SSE stall recovery, tracks concurrent requests independently by wire ID, and restarts the silence window only after all pending input is answered. Unsupported schemas and URL-mode forms remain the SDK's responsibility. Older supported hosts do not gain question cards from this patch; the `0.17.3` development pin does not override the host's runtime SDK. The maintainer verified desktop question selection, cancellation and a six-minute pending-question wait with recovery enabled after reloading the latest plugin through the real `agy` CLI. Mobile question-card verification remains pending; see `VALIDATION.md` for the manual-test scope.
 - On restored-approval Stop timeout, the SDK releases permission promises and emits runtime failure. Actual host/UI dismissal has not been validated.

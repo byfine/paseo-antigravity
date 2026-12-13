@@ -13,6 +13,7 @@ import {
   type Context,
   type OwnedTransport,
 } from "./transport";
+import { DEFAULT_PROVIDER_ID } from "./provider-config";
 import { vendor, options } from "./vendor";
 import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
@@ -48,9 +49,6 @@ interface ProxyStart {
   upstreamOwnsNames?: boolean;
 }
 type SessionOpen = Extract<ProviderInput, { type: "session.open" }>;
-
-export const DEFAULT_PROVIDER_ID = "better-paseo-antigravity";
-export const CUSTOM_PROVIDER_ID = "better-paseo-antigravity-custom";
 
 export function provider(
   testOptions: {

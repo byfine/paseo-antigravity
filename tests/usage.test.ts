@@ -144,7 +144,7 @@ test("usage source discovers account and parses official multi-group usage forma
   assert.equal(p.label, "Better Paseo Antigravity");
   assert.equal(s.id, p.id);
   assert.equal(s.provider, p.id);
-  assert.deepEqual(s.providers, [p.id, "better-paseo-antigravity-custom"]);
+  assert.deepEqual(s.providers, [p.id]);
   assert.equal(s.label, p.label);
   assert.equal("refresh" in s, false);
 

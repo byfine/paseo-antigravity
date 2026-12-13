@@ -1,5 +1,25 @@
 # Better Paseo Antigravity validation
 
+## 0.13.0 release: omit `antigravity.systemPrompt.append` on `session/load`
+
+- Fixes [#19](https://github.com/robbin/paseo-antigravity/issues/19): `vendor.sessionOpen` now mirrors the SDK's `readNativeSessionId` + truthiness branch (`persistence.data` is a non-null, non-array object with a non-empty string `sessionId`) and sends `_meta.antigravity.systemPrompt.append` only on `session/new`, omitting it on `session/load`.
+- Documented the trade-off in `README.md` (`Known Boundaries`): resumed and externally imported sessions retain their persisted prompt; later `daemon.appendSystemPrompt` or prompt-plugin changes apply only to new sessions.
+- Live `agy 1.5.30` verification (isolated `--gemini-dir`, three fresh `agy acp` processes):
+  - `session/new` with `MARKER_ALPHA_111` persisted it in `trajectory_metadata_blob` and delivered it in `gen_metadata`.
+  - Fresh-process `session/load` with `MARKER_BETA_222` left `trajectory_metadata_blob` unchanged but stacked both `ALPHA` and `BETA` in `gen_metadata` (`cachedReadTokens: 0`).
+  - Fresh-process `session/load` omitting `antigravity.systemPrompt` (both with empty `_meta: {}` and with SDK `0.17.3`'s `_meta: { _paseo: { systemPrompt: "MARKER_BETA_222" } }`) kept `ALPHA` intact with zero `BETA` in `gen_metadata` and restored prompt-cache hits (`cachedReadTokens: 7379` / `7403`).
+- macOS release checks (2026-12-12): `pnpm typecheck` and `git diff --check` passed. `pnpm test` (SDK `0.17.3`): 808 passed, 10 Windows-only skipped, 0 failed. `pnpm test:current` (SDK `0.20.3`): 843 passed, 10 Windows-only skipped, 0 failed.
+- No production daemon reload, interactive desktop/mobile UI test, or Windows CI run during local prep.
+
+## 0.12.0 release: named custom providers and session quota ownership
+
+- Replaces the fixed provider list with startup discovery from `agents.providers`. The plugin reads the local Paseo config synchronously because the server contribution must finish before the daemon snapshots its provider catalog. Discovery keeps only matching IDs, skipping disabled entries and entries with `extends`. It does not pass configuration values into launches or log parser errors. The host resolves overrides.
+- Each registration owns a separate usage source and launch cache. Session discovery requires a matching provider and a host-supplied launch; only the main source accepts global discovery. This respects Paseo's session launch filtering in [publishUsageSources](https://github.com/getpaseo/paseo/blob/v0.21.1/packages/server/src/server/plugins/index.ts#L995-L1028). A shared login can have separate reports across providers.
+- Isolated macOS smoke test (Paseo `0.21.1`, temporary daemon home, relay off, mock ACP wrapper): main plus seven named providers available. Sent a test prompt through each custom provider; each agent-scoped usage refresh returned exactly its own source with 48% weekly usage from the fixture. The first host-wide refresh queried the main provider and the one active custom session, not the six unused profiles. Renaming a provider followed by daemon config reload and plugin reload removed the old ID and made the new ID available. The daemon rejected a dotted ID during setup; test fixtures and discovery now follow the narrower config naming rules.
+- macOS release checks (2026-12-12): `pnpm typecheck`, `git diff --check`, and JSON configuration examples passed. Final `pnpm test` (SDK `0.17.3`): 786 passed, 10 Windows-only skipped. Final `pnpm test:current` (SDK `0.20.3`): 821 passed, 10 Windows-only skipped. No failures or cancellations in the final run.
+- The first SDK `0.20.3` run observed two preflight list requests instead of one in the unchanged 300 ms hung-upstream case (`tests/mcp-proxy.test.ts:299`). The isolated file passed all 30 tests, then both full suites passed without changing proxy code, timeouts or assertions.
+- No production daemon reload, live account request, or interactive desktop/mobile or Windows testing.
+
 ## 0.11.0 release: upstream provider parity and `agy >= 1.5.26` MCP lazy-proxy unwrapping
 
 - Aligns provider capabilities with Paseo's built-in Antigravity provider while preserving Better Paseo Antigravity's stability hardening, opt-in Full access (`autoAcceptMode.default: false`), `--disable-telemetry`, automatic plan-quota refresh (`server/usage.ts` unchanged), and `requirements.paseo: ">=0.17.3"`:
