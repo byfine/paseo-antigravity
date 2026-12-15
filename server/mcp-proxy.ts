@@ -11,11 +11,14 @@ import {
 import type { AddressInfo } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import {
+  buildCoercionRules,
+  coerceToolArguments,
   expose,
   isMetaTool,
   resolveCall,
   searchTools,
   TOOL_SEARCH,
+  type CoerceResult,
   type Exposure,
   type McpTool,
 } from "./mcp-tools";
@@ -31,10 +34,9 @@ const REQUEST_DROPPED = [...HOP_BY_HOP, "host", "expect", "content-length",
   // Without this the upstream may compress the tools/list body the proxy rewrites.
   "accept-encoding", "authorization"];
 
-const record = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const record = (value: unknown): Record<string, unknown> => isRecord(value) ? value : {};
 
 /** Headers that may cross the proxy: not per-hop, and not named by `Connection`. */
 function forwardable(headers: IncomingHttpHeaders, dropped: readonly string[]): OutgoingHttpHeaders {
@@ -63,6 +65,13 @@ export function paseoUpstream(name: string, server: unknown): URL | undefined {
   }
 }
 
+export interface CoercionEvent {
+  tool: string;
+  route: "direct" | "meta";
+  count: number;
+  paths: string[];
+}
+
 export interface McpProxyOptions {
   upstream: URL;
   /** The session's own upstream headers. Held in memory only, never logged. */
@@ -72,6 +81,8 @@ export interface McpProxyOptions {
   onExposure?: (exposure: Omit<Exposure, "tools">) => void;
   /** Called once, when upstream tools first have to be hidden behind the meta-tools. */
   onShadowed?: (names: string[]) => void;
+  /** Forwarded changes only. No argument values or dynamic keys. */
+  onCoerced?: (event: CoercionEvent) => void;
   listTimeoutMs?: number;
   /** Aborting it stops a proxy that has not finished starting; `createMcpProxy` then rejects. */
   signal?: AbortSignal;
@@ -80,6 +91,7 @@ export interface McpProxyOptions {
 export interface McpProxy {
   readonly url: string;
   readonly headers: Record<string, string>;
+  readonly coerce: (toolName: string, args: Record<string, unknown>) => CoerceResult;
   close(): Promise<void>;
 }
 
@@ -205,9 +217,8 @@ const rpcError = (res: ServerResponse, status: number, id: unknown, code: number
 
 /**
  * One loopback HTTP proxy per session. It rewrites the tools/list result and routes the two
- * meta-tools; every other message is streamed to the session's own upstream unchanged, which
- * applies the session's own tool policy exactly as it does without the proxy. It keeps no
- * tool cache: each meta-tool call re-reads the session's current upstream list, so a
+ * meta-tools. The preflight snapshot only normalizes arguments, never decides membership:
+ * each meta-tool call re-reads the session's current upstream list, so a
  * `tool_call` can never reach a tool the session could not already call.
  *
  * Before it listens, it reads the upstream list once itself. If a tool there is already
@@ -367,6 +378,10 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
     throw new UpstreamError();
   };
 
+  const reportCoerced = (event: CoercionEvent) => {
+    try { options.onCoerced?.(event); } catch { /* Diagnostics must never affect a call. */ }
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     if (req.headers.host !== authority || req.url !== PATH) {
       res.writeHead(404).end();
@@ -422,7 +437,20 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
     }
 
     // Any other name, listed directly or not, is the upstream's to accept or refuse.
-    if (!isMetaTool(params.name)) return pipe(res, "POST", req.headers, body, id);
+    if (!isMetaTool(params.name)) {
+      if (typeof params.name !== "string" || !isRecord(params.arguments))
+        return pipe(res, "POST", req.headers, body, id);
+      const coerced = coerce(params.name, params.arguments);
+      if (!coerced.changed) return pipe(res, "POST", req.headers, body, id);
+      let rewritten: Buffer;
+      try {
+        rewritten = Buffer.from(JSON.stringify({ ...message, params: { ...params, arguments: coerced.arguments } }));
+      } catch {
+        return pipe(res, "POST", req.headers, body, id);
+      }
+      pipe(res, "POST", req.headers, rewritten, id);
+      return reportCoerced({ tool: params.name, route: "direct", count: coerced.count, paths: coerced.paths });
+    }
     const toolResult = (text: string, isError = false) =>
       json(res, 200, { jsonrpc: "2.0", id, result: {
         content: [{ type: "text", text }],
@@ -432,7 +460,7 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
       } });
     let tools: McpTool[];
     try {
-      const all = (await listAll(res, lastList ?? ownList!)).tools;
+      const all = (await listAll(res, lastList ?? ownList)).tools;
       tools = all.filter((tool) => !isMetaTool(tool.name));
       reportShadowed(all.filter((tool) => isMetaTool(tool.name)).map((tool) => tool.name));
     } catch {
@@ -444,10 +472,13 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
     }
     const target = resolveCall(tools, params.arguments);
     if ("error" in target) return toolResult(target.error, true);
-    return pipe(res, "POST", req.headers,
-      Buffer.from(JSON.stringify({ ...(message as object), params: { ...params, ...target } })), id,
+    const coerced = coerce(target.name, target.arguments);
+    pipe(res, "POST", req.headers,
+      Buffer.from(JSON.stringify({ ...message, params: { ...params, name: target.name, arguments: coerced.arguments } })), id,
       // The modern transport cross-checks this header against params.name.
       req.headers["mcp-name"] === undefined ? {} : { "mcp-name": target.name });
+    if (coerced.changed)
+      reportCoerced({ tool: target.name, route: "meta", count: coerced.count, paths: coerced.paths });
   };
 
   // The proxy's own first read of the list, tried as the current protocol revision and
@@ -455,7 +486,7 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
   const json2026 = { "content-type": "application/json", accept: "application/json, text/event-stream" };
   // It runs while the session waits to open, so both attempts share one shorter deadline.
   const preflightDeadline = Date.now() + Math.min(options.listTimeoutMs ?? 30_000, 5_000);
-  let ownList: ListTemplate | undefined;
+  let preflight: { template: ListTemplate; tools: McpTool[] } | undefined;
   for (const template of [
     { headers: { ...json2026, "mcp-method": "tools/list", "mcp-protocol-version": "2026-07-28" }, params: { _meta: {
       "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -474,10 +505,13 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
     }
     const taken = tools.filter((tool) => isMetaTool(tool.name)).map((tool) => tool.name);
     if (taken.length) throw new MetaToolCollision(taken);
-    ownList = template;
+    preflight = { template, tools };
     break;
   }
-  if (!ownList) throw new UpstreamError();
+  if (!preflight) throw new UpstreamError();
+  const { template: ownList, tools } = preflight;
+  const coercionRules = buildCoercionRules(tools);
+  const coerce: McpProxy["coerce"] = (name, args) => coerceToolArguments(coercionRules, name, args);
 
   const server = createServer((req, res) => {
     handle(req, res).catch(() => {
@@ -500,6 +534,7 @@ async function startMcpProxy(options: McpProxyOptions, inflight: Set<ClientReque
   const proxy: McpProxy = {
     url: `http://${authority}${PATH}`,
     headers: { Authorization: expected.toString() },
+    coerce,
     close: () => (closing ??= new Promise<void>((resolve) => {
       // One request failing to clean up must not keep the listener open.
       for (const upstream of inflight) {

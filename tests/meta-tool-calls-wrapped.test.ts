@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { MetaToolCalls } from "../server/meta-tool-calls.ts";
-import { parseCall } from "../server/mcp-tools.ts";
+import { buildCoercionRules, coerceToolArguments, parseCall } from "../server/mcp-tools.ts";
 import { mapToolCall } from "../server/tool-calls.ts";
 
 const options = ["allow_always", "allow_once", "reject_always", "reject_once"].map(kind => ({ optionId: kind, kind }));
@@ -16,6 +16,54 @@ const frame = (call: object, permission = false, sessionId = "s", toolCallId = "
 }) as AcpStreamMessage;
 const body = (frame: AcpStreamMessage) => (frame as { params: { update?: Record<string, any>; toolCall?: Record<string, any> } }).params;
 const target = { name: "kill_agent", arguments: { agentId: "a", toolSummary: "inner" }, toolSummary: "outer" };
+
+const rules = buildCoercionRules([{ name: "create_agent", inputSchema: {
+  type: "object", properties: { settings: { type: "object", properties: { features: { type: "object" } } } },
+} }]);
+const coerce = (name: string, args: Record<string, unknown>) => coerceToolArguments(rules, name, args);
+
+for (const meta of [false, true])
+  test(`wrapped ${meta ? "meta" : "direct"} sparse and full approvals match the live call but not replay`, () => {
+    const calls = new MetaToolCalls();
+    const args = { settings: JSON.stringify({ features: '{"fast_mode":true}' }) };
+    const direct = { ServerName: "paseo", ToolName: "create_agent", Arguments: args };
+    const rawInput = meta ? wire({ name: "create_agent", arguments: JSON.stringify(args) }).rawInput : direct;
+    const source = { name: "call_mcp_tool", rawInput, args: rawInput };
+    const before = structuredClone(source);
+    const expected = { ...direct, Arguments: coerce("create_agent", args).arguments };
+    for (const permission of [false, true]) {
+      for (const input of [source, { rawInput: null, args: {} }, { name: "call_mcp_tool", args: {} }]) {
+        const mapped = calls.map(frame(input, permission), () => true, coerce);
+        const call = body(mapped).toolCall ?? body(mapped).update!;
+        assert.equal(call.name, "call_mcp_tool");
+        assert.deepEqual(call.rawInput, expected);
+        assert.deepEqual(call.args, expected);
+        if (permission) assert.deepEqual((mapped as any).params.options,
+          meta ? options.filter(o => o.kind.endsWith("_once")) : options);
+      }
+    }
+    assert.deepEqual(source, before);
+    const sparse = frame({ rawInput: null });
+    assert.equal(calls.map(sparse, () => true), sparse, "history cannot inherit a normalized live input");
+    const replay = frame(source);
+    const restored = calls.map(replay, () => true);
+    if (meta) assert.deepEqual(body(restored).update!.rawInput, direct);
+    else assert.equal(restored, replay);
+    assert.equal(calls.map(replay, () => false), replay);
+  });
+
+test("wrapped direct coercion never substitutes stale arguments for a new bad or unrelated input", () => {
+  const direct = { ServerName: "paseo", ToolName: "create_agent", Arguments: { settings: "{}" } };
+  for (const rawInput of [{ ...direct, ServerName: "other" }, { ...direct, ToolName: "tool_search" },
+    { ...direct, Arguments: [] }, { ...direct, Arguments: { settings: {} } }, "bad"]) {
+    const calls = new MetaToolCalls();
+    calls.map(frame({ name: "call_mcp_tool", rawInput: direct }), () => true, coerce);
+    const next = frame({ name: "call_mcp_tool", rawInput }, true);
+    assert.equal(calls.map(next, () => true, coerce), next);
+    const sparse = frame({ rawInput: null }, true);
+    assert.equal(calls.map(sparse, () => true, coerce), sparse);
+  }
+});
 
 test("native lazy + proxy unwraps to exactly the forwarded tool, input, and downstream MCP detail", () => {
   const calls = new MetaToolCalls();

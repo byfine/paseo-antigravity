@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { MetaToolCalls } from "../server/meta-tool-calls.ts";
-import { parseCall } from "../server/mcp-tools.ts";
+import { buildCoercionRules, coerceToolArguments, parseCall } from "../server/mcp-tools.ts";
 
 const META = "mcp_paseo_tool_call";
 /** A session whose proxy is exposing the meta-tools. */
@@ -23,6 +23,54 @@ const wire = (target: unknown, args: unknown = { agentId: "a" }) => ({
   name: META, title: `Run ${META}`, kind: "other", status: "pending",
   rawInput: { name: target, arguments: args, toolSummary: "Stop agent" },
   args: { name: target, arguments: args, toolSummary: "Stop agent" },
+});
+
+const rules = buildCoercionRules([{ name: "create_agent", inputSchema: {
+  type: "object", properties: { settings: { type: "object" }, initialPrompt: { type: "string" } },
+} }]);
+const coerce = (name: string, args: Record<string, unknown>) => coerceToolArguments(rules, name, args);
+
+for (const meta of [false, true])
+  test(`legacy ${meta ? "meta" : "direct"} approval, update and sparse frames agree with forwarding`, () => {
+    const calls = new MetaToolCalls();
+    const args = { settings: '{"thinkingOptionId":"high"}', initialPrompt: "{}", toolSummary: "summary" };
+    const direct = "mcp_paseo_create_agent";
+    const source = meta ? wire("create_agent", JSON.stringify(args)) : { name: direct, rawInput: args, args };
+    const options = [{ kind: "allow_once" }, { kind: "allow_always" }];
+    const expected = coerce("create_agent", meta
+      ? { settings: args.settings, initialPrompt: args.initialPrompt } : args).arguments;
+    const before = structuredClone(source);
+    for (const frame of [update(source), permission({ rawInput: null, args: {} }, options),
+      permission(source, options), update({ sessionUpdate: "tool_call_update", args: {}, status: "completed" })]) {
+      const mapped = calls.map(frame, () => true, coerce);
+      const approval = "method" in frame && frame.method === "session/request_permission";
+      const got = body(mapped, approval ? "toolCall" : "update");
+      assert.equal(got.name, direct);
+      assert.deepEqual(got.rawInput, expected);
+      assert.deepEqual(got.args, expected);
+      if (approval) assert.deepEqual((mapped as any).params.options, meta ? options.slice(0, 1) : options);
+    }
+    assert.deepEqual(source, before);
+    const replay = update(source);
+    const restored = calls.map(replay, () => true);
+    if (meta) assert.equal((body(restored).rawInput as typeof args).settings, args.settings);
+    else assert.equal(restored, replay);
+    const disabled = permission(source, options);
+    assert.equal(calls.map(disabled, () => false), disabled);
+    const other = update({ sessionUpdate: "tool_call_update" }, "other");
+    assert.equal(calls.map(other, () => true, coerce), other);
+  });
+
+test("unchanged, ambiguous and non-Paseo legacy calls stay identical", () => {
+  const calls = new MetaToolCalls(["paseo", "paseo_create"]);
+  const ambiguous = update({ name: "mcp_paseo_create_agent", rawInput: { settings: "{}" } });
+  assert.equal(calls.map(ambiguous, () => true, coerce), ambiguous);
+  for (const source of [
+    update({ name: "mcp_other_create_agent", rawInput: { settings: "{}" } }),
+    update({ name: "mcp_paseo_tool_search", rawInput: { settings: "{}" } }),
+    update({ name: "mcp_paseo_create_agent", rawInput: { settings: {} } }),
+    update({ name: "mcp_paseo_create_agent", rawInput: ["{}"] }),
+  ]) assert.equal(new MetaToolCalls().map(source, () => true, coerce), source);
 });
 
 test("a proxied call is presented as the real Paseo tool with its own arguments", () => {

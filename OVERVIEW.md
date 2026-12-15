@@ -45,15 +45,18 @@ Live-update semantics:
 
 ### Plugin settings: Paseo MCP lazy proxy
 
-agy >= 1.5.26 already lazy-loads client MCP tools through native `call_mcp_tool`, so this proxy is usually unnecessary on those versions. If enabled, it supports double-wrapper unwrapping for approvals, timeline rows and replay, but adds an extra `tool_search` round trip.
+`agy >= 1.5.26` already lazy-loads client MCP tools through `call_mcp_tool`. You usually don't need the proxy for discovery, but the wrapper does not enforce each tool's nested schema. The model may send an object (such as `create_agent.settings`) or an array as a JSON string. The proxy can correct these calls and unwrap `call_mcp_tool` around `paseo.tool_call` for approvals, timeline rows and replay.
 
-An opt-in workaround, off by default, for older versions of `agy acp` loading every session-injected MCP tool eagerly and silently dropping the largest ones once the shared tool budget is exceeded ([antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)). Settings are stored per daemon host (`mcp-lazy-proxy`) and are read only when a session is created or reconnected; an open session keeps its tool list.
+Older `agy acp` versions load all session-injected MCP tools eagerly and can silently drop the largest tools when the shared budget runs out ([antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)). The proxy is off by default. Its per-host settings (`mcp-lazy-proxy`) apply only to new or reconnected sessions.
 
 - Only the `paseo` MCP server that Paseo itself injects is proxied. Other MCP servers pass through unchanged.
 - A short, editable list of tools stays listed under their own names (by default eight Paseo orchestration tools; tools from other plugins are never assumed). Every other tool is reached through `tool_search` and `tool_call`.
-- Outside Full access, proxied calls require individual approval and are shown as the real `paseo.<tool>` with exactly the arguments that will be forwarded, in the approval card, the timeline and history replay. A `tool_call` approval never offers a lasting option, and an approved call is never redirected to a different tool.
+- Search results and tool membership are never cached. Each `tool_search` and `tool_call` reads every page of the current upstream list. Direct calls make no extra list request and pass through byte for byte if no arguments change.
+- Only a successfully started proxy normalizes arguments. It compiles rules from the complete preflight list and freezes them for the session. It converts a string only if the schema excludes strings and one JSON parse yields an allowed object or array. Text such as `initialPrompt` stays text. Separately, `tool_call.arguments` also accepts a string encoding one JSON object.
+- Outside Full access, calls still require individual approval. The approval card, live timeline and HTTP forwarder use the same rules for the real `paseo.<tool>` and its arguments, even if the upstream schema changes during approval. A `tool_call` approval never offers a lasting option. Replay can restore tool names but never applies the current schema to historical arguments.
+- When forwarding a normalized call, the proxy logs only the session ID, tool name, route, conversion count and up to 16 paths of at most 64 characters each. Paths retain fixed schema keys, replacing dynamic keys with `*` and array indices with `[]`. No argument values or dynamic keys are logged.
 - The proxy runs inside the plugin process, one loopback listener per session with a random secret, and closes with that session. It forwards each call once and never retries.
-- Reaching a deferred tool costs an extra `tool_search` round trip. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers. Usually leave it off on agy >= 1.5.26.
+- Reaching a deferred tool costs an extra `tool_search` round trip. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers.
 
 ### Three recovery gates
 

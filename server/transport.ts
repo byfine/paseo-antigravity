@@ -10,6 +10,7 @@ import { LoadBoundary } from "./load-boundary";
 import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-job";
 import { MetaToolCalls } from "./meta-tool-calls";
 import { ambiguousServer } from "./mcp-tools";
+import type { McpProxy } from "./mcp-proxy";
 
 export interface Context {
   cwd: string;
@@ -23,6 +24,7 @@ export interface Context {
    * was found to have tools of those names. Unset when neither is known.
    */
   metaTools?: "proxy" | "upstream";
+  coerceToolArgs?: McpProxy["coerce"];
 }
 export interface OwnedTransport {
   stream: AcpStream;
@@ -104,7 +106,7 @@ export function createTransport(
   }
   const watch = new Watch(limits, stallConfig);
   const toolResults = new ToolResultMapper();
-  const metaToolCalls = new MetaToolCalls();
+  const metaToolCalls = new MetaToolCalls(context.mcpServerNames);
   // With a server such as `paseo_tool` the wire name does not say whose call it is, and
   // where Paseo has its own tool of that name a recorded call may well be that tool's.
   const metaToolsAmbiguous = context.metaTools === "upstream" ||
@@ -197,7 +199,11 @@ export function createTransport(
   };
   const deliver = (wire: AcpStreamMessage) => {
     // Restore proxied Paseo calls first so the watch, the SDK and replay all see the real tool.
-    const frame = metaToolCalls.map(wire, restoreMetaTool);
+    // Restoring historical tool names is safe; applying today's schema to old inputs is not.
+    const nativeSessionId = (wire as { params?: { sessionId?: unknown } }).params?.sessionId;
+    const coerce = !metaToolsAmbiguous && context.metaTools === "proxy" && context.coerceToolArgs &&
+      typeof nativeSessionId === "string" && !watch.replaying(nativeSessionId) ? context.coerceToolArgs : undefined;
+    const frame = metaToolCalls.map(wire, restoreMetaTool, coerce);
     watch.observe("in", frame, Date.now());
     controller.enqueue(toolResults.map(frame));
   };
