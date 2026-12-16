@@ -30,8 +30,68 @@ function assertMcpPermission(request: Extract<ProviderEvent, { type: "session.pe
     hasMcpIdentity ? { server: "paseo", tool } : undefined);
 }
 
+interface AgentCall { wrapped: boolean; meta: boolean; server?: string }
+const agentArgs = { initialPrompt: '{"task":"private"}',
+  settings: JSON.stringify({ thinkingOptionId: "high", features: '{"fast_mode":true}' }) };
+const agentSchema = { type: "object", properties: {
+  settings: { type: "object", properties: { features: { type: "object" } } },
+  initialPrompt: { type: "string" },
+} };
+
+// Like the standard fixture, but exercises all four ACP forms. Always execute
+// the original wire input, never the provider's presentation of the approval.
+const agentFixture = String.raw`
+const { wrapped, meta, server = "paseo", args } = JSON.parse(process.env.AGENT_CALL);
+const name = server === "paseo_create" ? "agent" : "create_agent";
+const tool = meta ? "tool_call" : name;
+const input = meta ? { name, arguments: JSON.stringify({ ...args, toolSummary: "inner" }) } : args;
+const call = { toolCallId: "agent", kind: "execute", title: "Run " + tool,
+  name: wrapped ? "call_mcp_tool" : "mcp_" + server + "_" + tool,
+  rawInput: wrapped ? { ServerName: server, ToolName: tool, Arguments: input } : input };
+const send = m => console.log(JSON.stringify({ jsonrpc: "2.0", ...m }));
+const update = u => send({ method: "session/update", params: { sessionId: "native", update: u } });
+let endpoint, prompt;
+require("node:readline").createInterface({ input: process.stdin }).on("line", async line => {
+  const m = JSON.parse(line), reply = result => send({ id: m.id, result });
+  if (m.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+  if (m.method === "session/new" || m.method === "session/load") {
+    const { mcpServers } = m.params;
+    endpoint = mcpServers.find(s => s.name === server);
+    require("node:fs").appendFileSync(process.env.WIRE_FILE, JSON.stringify({ method: m.method, mcpServers }) + "\n");
+    if (m.method === "session/load")
+      update({ sessionUpdate: "tool_call", ...call, status: "completed", rawOutput: "recorded" });
+    reply(m.method === "session/new" ? { sessionId: "native" } : {});
+    return update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+  }
+  if (m.method === "session/close") return reply({});
+  if (m.method === "session/prompt") {
+    prompt = m.id;
+    update({ sessionUpdate: "tool_call", ...call, status: "pending" });
+    return send({ id: "approval", method: "session/request_permission", params: {
+      sessionId: "native", toolCall: { ...call, status: "pending" }, options: [
+        { optionId: "always", name: "Always", kind: "allow_always" },
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    } });
+  }
+  if (m.id !== "approval" || m.method) return;
+  const allowed = m.result.outcome.optionId === "allow";
+  let rawOutput = "denied";
+  if (allowed) {
+    const res = await fetch(endpoint.url, { method: "POST",
+      headers: { "content-type": "application/json",
+        ...Object.fromEntries((endpoint.headers ?? []).map(h => [h.name, h.value])) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: input } }),
+    });
+    rawOutput = (await res.json()).result?.content[0].text ?? "error";
+  }
+  update({ sessionUpdate: "tool_call_update", toolCallId: "agent", status: allowed ? "completed" : "failed", rawOutput });
+  send({ id: prompt, result: { stopReason: "end_turn" } });
+});`;
+
 async function setup(options: { store?: { enabled: boolean; directTools?: string[] }; scenario?: string;
-  createMcpProxy?: typeof createMcpProxy; tools?: string[]; hold?: boolean } = {}) {
+  createMcpProxy?: typeof createMcpProxy; tools?: string[]; hold?: boolean; agentCall?: AgentCall } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "mcp-proxy-session-"));
   const wireFile = join(dir, "wire.jsonl");
   const seen: Array<{ url: string; authorization?: string; method?: string }> = [];
@@ -39,6 +99,8 @@ async function setup(options: { store?: { enabled: boolean; directTools?: string
   const ran: Array<{ name: string; arguments: unknown }> = [];
   // With `hold`, list requests are answered only once released.
   const hold = { active: options.hold === true, answers: [] as Array<() => void>, dropped: 0 };
+  const schemas = new Map<string, unknown>();
+  if (options.agentCall) schemas.set("create_agent", agentSchema);
   const upstream = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk)).on("end", () => {
@@ -49,7 +111,8 @@ async function setup(options: { store?: { enabled: boolean; directTools?: string
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "tools/call"
           ? { content: [{ type: "text", text: `ran ${rpc.params.name}` }] }
-          : { tools: (options.tools ?? ["list_agents", "create_agent", "kill_agent"]).map(tool) } }));
+          : { tools: (options.tools ?? ["list_agents", "create_agent", "kill_agent"]).map(name =>
+            schemas.has(name) ? { name, inputSchema: schemas.get(name) } : tool(name)) } }));
       };
       if (!hold.active || rpc.method === "tools/call") return answer();
       res.once("close", () => { if (!res.writableEnded) hold.dropped++; });
@@ -75,8 +138,9 @@ async function setup(options: { store?: { enabled: boolean; directTools?: string
     capabilities: ["prompt.message", "session.persistence", "permission"],
     launch: {
       command: process.execPath,
-      args: [fileURLToPath(new URL("./mcp-proxy-fixture.mjs", import.meta.url))],
-      env: { PATH: process.env.PATH!, WIRE_FILE: wireFile, SCENARIO: options.scenario ?? "" },
+      args: options.agentCall ? ["-e", agentFixture] : [fileURLToPath(new URL("./mcp-proxy-fixture.mjs", import.meta.url))],
+      env: { PATH: process.env.PATH!, WIRE_FILE: wireFile, SCENARIO: options.scenario ?? "",
+        ...(options.agentCall ? { AGENT_CALL: JSON.stringify({ ...options.agentCall, args: agentArgs }) } : {}) },
     },
   });
   const rows: ProviderEvent[] = [];
@@ -112,7 +176,7 @@ async function setup(options: { store?: { enabled: boolean; directTools?: string
     ...extra,
   });
   return {
-    c, rows, wait, config, seen, ran, state, origin, hold,
+    c, rows, wait, config, seen, ran, state, origin, hold, schemas,
     /** Answers the held list requests and stops holding. */
     release() {
       hold.active = false;
@@ -316,6 +380,105 @@ for (const behavior of ["allow", "deny"] as const)
       assert.equal(replay.item.status, behavior === "allow" ? "completed" : "failed");
       assert.deepEqual(replay.item.detail, { type: "unknown", input: { agentId: "a" },
         output: behavior === "allow" ? "ran kill_agent" : "denied" });
+    } finally { await h.close(); }
+  });
+
+for (const wrapped of [false, true])
+for (const meta of [false, true])
+for (const behavior of ["allow", "deny"] as const)
+  test(`agent coercion: ${wrapped ? "wrapped" : "legacy"} ${meta ? "meta" : "direct"} ${behavior} across approval, execution and replay`,
+    { timeout: 15000 }, async t => {
+      const log = t.mock.method(console, "log", () => {});
+      const events = () => log.mock.calls.flatMap(({ arguments: [prefix, event] }) =>
+        prefix === "[antigravity:mcp-proxy:coerced]" ? [JSON.parse(event)] : []);
+      const h = await setup({ store: { enabled: true }, agentCall: { wrapped, meta } });
+      try {
+        await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config: h.config() });
+        const opened = await h.wait(e => e.type === "session.opened");
+        assert.ok(opened.type === "session.opened");
+        await h.wait(e => e.type === "session.ready");
+        await prompt(h);
+        const permission = await h.wait(e => e.type === "session.permission");
+        assert.ok(permission.type === "session.permission");
+        const request = permission.request;
+        const expected = { initialPrompt: agentArgs.initialPrompt,
+          settings: { thinkingOptionId: "high", features: { fast_mode: true } } };
+        assert.deepEqual(request.input, wrapped
+          ? { ServerName: "paseo", ToolName: "create_agent", Arguments: expected } : expected);
+        assert.deepEqual(request.actions?.map(action => action.id), meta ? ["allow", "deny"] : ["always", "allow", "deny"]);
+        const detail = (request as { detail?: unknown }).detail;
+        if (hasMcpIdentity || detail) assert.deepEqual(detail, { type: "unknown", input: expected, output: null });
+        assert.deepEqual(h.ran, []);
+        assert.deepEqual(events(), []);
+
+        // Re-list while the card is open. Neither this nor the meta-tool's
+        // subsequent membership check may change the already approved input.
+        h.schemas.set("create_agent", { type: "object", properties: { settings: { type: "string" } } });
+        const server = paseo((await h.wire())[0]);
+        const listed = await fetch(server.url!, {
+          method: "POST", headers: { "content-type": "application/json",
+            ...Object.fromEntries(server.headers!.map(h => [h.name, h.value])) },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        });
+        const listedBody = await listed.json() as { result: { tools: Array<{ inputSchema: unknown }> } };
+        assert.deepEqual(listedBody.result.tools[0].inputSchema, h.schemas.get("create_agent"));
+        await h.c.send({ type: "session.permission", sessionId: "s", permissionId: request.id,
+          response: { behavior, selectedActionId: behavior } });
+        await h.wait(e => e.type === "session.turn" && e.state === "completed");
+        const shown = wrapped ? (request.input as { Arguments: unknown }).Arguments : request.input;
+        assert.deepEqual(h.ran, behavior === "allow" ? [{ name: "create_agent", arguments: shown }] : []);
+        const rows = h.rows.flatMap(e => e.type === "timeline.item" && e.item.type === "tool_call" ? [e.item] : []);
+        assert.ok(rows.length > 0);
+        for (const item of rows) {
+          assert.equal(item.name, "paseo.create_agent");
+          assert.deepEqual((item.detail as { input: unknown }).input, expected);
+        }
+        assert.deepEqual(rows.at(-1)!.detail, { type: "unknown", input: expected,
+          output: behavior === "allow" ? "ran create_agent" : "denied" });
+        if (behavior === "deny") {
+          assert.deepEqual(events(), []);
+          return;
+        }
+        assert.deepEqual(events(), [{ sessionId: "s", tool: "create_agent", route: meta ? "meta" : "direct",
+          count: 2, paths: ["settings", "settings.features"] }]);
+        await h.c.send({ type: "session.close", sessionId: "s", requestId: "close" });
+        await h.wait(e => e.type === "session.closed");
+        h.schemas.set("create_agent", agentSchema);
+        await h.c.send({ type: "session.open", sessionId: "r", requestId: "load", history: "replay",
+          config: h.config(), persistence: opened.persistence });
+        await h.wait(e => e.type === "session.ready" && e.sessionId === "r");
+        const replay = h.rows.find(e => e.type === "timeline.item" && e.sessionId === "r" && e.item.type === "tool_call");
+        assert.ok(replay?.type === "timeline.item" && replay.item.type === "tool_call");
+        assert.equal(replay.item.name, "paseo.create_agent");
+        assert.deepEqual(replay.item.detail, { type: "unknown", input: agentArgs, output: "recorded" });
+        assert.equal(events().length, 1);
+      } finally { await h.close(); }
+    });
+
+for (const mode of ["disabled", "failed", "ambiguous", "third-party", "legacy-collision"])
+  test(`agent coercion: ${mode} leaves the live approval and execution unchanged`, { timeout: 15000 }, async () => {
+    const server = mode === "third-party" ? "other" : mode === "legacy-collision" ? "paseo_create" : "paseo";
+    const wrapped = mode === "third-party" || mode === "failed";
+    const h = await setup({ store: { enabled: mode !== "disabled" }, agentCall: { wrapped, meta: false, server },
+      createMcpProxy: mode === "failed" ? async () => { throw Error("start failed"); } : undefined });
+    try {
+      const base = h.config();
+      const extra = mode === "ambiguous" ? "paseo_tool" : server;
+      const config = extra === "paseo" ? base : { ...base, mcpServers: { ...base.mcpServers,
+        [extra]: { type: "http" as const, url: h.origin + "/other", headers: {} } } };
+      await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config });
+      await h.wait(e => e.type === "session.ready");
+      await prompt(h);
+      const permission = await h.wait(e => e.type === "session.permission");
+      assert.ok(permission.type === "session.permission");
+      const name = server === "paseo_create" ? "agent" : "create_agent";
+      assert.deepEqual(permission.request.input, wrapped
+        ? { ServerName: server, ToolName: name, Arguments: agentArgs } : agentArgs);
+      assert.equal(h.seen.length, server === "paseo" ? 0 : 1, "only an active proxy should preflight");
+      await h.c.send({ type: "session.permission", sessionId: "s", permissionId: permission.request.id,
+        response: { behavior: "allow", selectedActionId: "allow" } });
+      await h.wait(e => e.type === "session.turn" && e.state === "completed");
+      assert.deepEqual(h.ran, [{ name, arguments: agentArgs }]);
     } finally { await h.close(); }
   });
 

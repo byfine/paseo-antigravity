@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createMcpProxy, MetaToolCollision, paseoUpstream, type McpProxy } from "../server/mcp-proxy.ts";
+import { createMcpProxy, MetaToolCollision, paseoUpstream, type CoercionEvent, type McpProxy } from "../server/mcp-proxy.ts";
 import { TOOL_CALL, TOOL_SEARCH, type Exposure } from "../server/mcp-tools.ts";
 
 interface Seen { method: string; url: string; headers: IncomingHttpHeaders; body: string; rpc?: Record<string, any> }
@@ -33,7 +33,8 @@ const standard: Reply = ({ rpc }, res) => {
  * and `reply` are what happens once agy talks to the proxy.
  */
 async function fixture(reply: Reply = standard, options: { directTools?: string[]; path?: string;
-  headers?: Record<string, string>; listTimeoutMs?: number; firstRead?: Reply; signal?: AbortSignal } = {}) {
+  headers?: Record<string, string>; listTimeoutMs?: number; firstRead?: Reply; signal?: AbortSignal;
+  onCoerced?: (event: CoercionEvent) => void } = {}) {
   const seen: Seen[] = [];
   const preflight: Seen[] = [];
   const exposures: Array<Omit<Exposure, "tools">> = [];
@@ -61,6 +62,7 @@ async function fixture(reply: Reply = standard, options: { directTools?: string[
     headers: options.headers ?? { Authorization: "Bearer upstream-token", "X-Session": "one" },
     directTools: options.directTools ?? ["create_agent"],
     onExposure: (exposure) => exposures.push(exposure),
+    onCoerced: options.onCoerced,
     onShadowed: (names) => shadowed.push(names),
     listTimeoutMs: options.listTimeoutMs,
     signal: options.signal,
@@ -393,6 +395,125 @@ test("direct calls and every other message reach the upstream byte for byte", as
     const get = await fetch(f.proxy.url, { headers: f.proxy.headers });
     assert.equal(get.status, 202);
     assert.equal(f.seen.at(-1)!.method, "GET");
+  } finally { await f.close(); }
+});
+
+// Put the relevant schema on page two; later lists deliberately return a different schema.
+const agentPreflight: Reply = ({ rpc }, res) => ok(res, rpc!.id, rpc!.params?.cursor === "p2"
+  ? { tools: [{ name: "create_agent", inputSchema: { type: "object", properties: {
+    initialPrompt: { type: "string" },
+    settings: { type: "object", properties: { features: { type: "object" } } },
+    labels: { type: "object", additionalProperties: { type: "object" } },
+  } } }] }
+  : { tools: [tool("list_agents")], nextCursor: "p2" });
+
+test("direct calls without conversions preserve the original bytes, skip listing and emit nothing", async () => {
+  const events: CoercionEvent[] = [];
+  const f = await fixture(standard, { firstRead: agentPreflight, onCoerced: e => events.push(e) });
+  try {
+    const bodies = [
+      { settings: { features: { fast_mode: true } }, labels: {} },
+      { initialPrompt: '{"task":"中文"}' }, { initialPrompt: "{not JSON" }, { settings: "{bad" },
+      null, [], "{}", undefined,
+    ].map(args => "  " + JSON.stringify(call("create_agent", args), null, 2) + "\n");
+    for (const body of bodies) assert.equal((await post(f.proxy, body)).status, 200);
+    assert.deepEqual(f.seen.map(entry => entry.body), bodies);
+    assert.deepEqual(events, []);
+  } finally { await f.close(); }
+});
+
+test("direct and meta calls use the same preflight snapshot, never the latest membership schema", async () => {
+  const events: CoercionEvent[] = [];
+  const f = await fixture(standard, { firstRead: agentPreflight, onCoerced: e => events.push(e) });
+  try {
+    const args = { initialPrompt: '{"secret":"prompt"}',
+      settings: JSON.stringify({ features: '{"fast_mode":true}' }),
+      labels: JSON.stringify({ confidentialKey: '{"private":"sensitive"}' }) };
+    const expected = { initialPrompt: args.initialPrompt, settings: { features: { fast_mode: true } },
+      labels: { confidentialKey: { private: "sensitive" } } };
+    const approved = f.proxy.coerce("create_agent", args);
+    assert.deepEqual(approved.arguments, expected);
+    assert.equal(f.preflight.length, 2);
+    assert.equal(f.seen.length, 0);
+    const listed = await post(f.proxy, list);
+    assert.deepEqual(listed.body.result.tools[0].inputSchema, tool("create_agent").inputSchema);
+    const search = await post(f.proxy, call(TOOL_SEARCH, { query: "create_agent" }));
+    assert.deepEqual(JSON.parse(search.body.result.content[0].text).tools[0].inputSchema, tool("create_agent").inputSchema);
+    assert.deepEqual(f.proxy.coerce("create_agent", args), approved);
+    assert.deepEqual(events, []);
+    f.seen.length = 0;
+    await post(f.proxy, call("create_agent", args, "direct"));
+    assert.deepEqual(f.seen.map(entry => entry.rpc?.method), ["tools/call"]);
+    await post(f.proxy, call(TOOL_CALL, { name: "create_agent",
+      arguments: JSON.stringify({ ...args, toolSummary: "not forwarded" }) }, "meta"), { "mcp-name": TOOL_CALL });
+    assert.deepEqual(f.seen.map(entry => entry.rpc?.method), ["tools/call", "tools/list", "tools/list", "tools/call"]);
+    assert.equal(f.calls()[1].headers["mcp-name"], "create_agent");
+    assert.deepEqual(f.calls().map(entry => entry.rpc), ["direct", "meta"].map(id => call("create_agent", expected, id)));
+    assert.deepEqual(events, ["direct", "meta"].map(route => ({
+      tool: "create_agent", route, count: 4, paths: ["settings", "settings.features", "labels", "labels.*"],
+    })));
+    assert.doesNotMatch(JSON.stringify(events), /confidentialKey|sensitive|private|prompt|fast_mode/);
+    await post(f.proxy, call(TOOL_CALL, { name: "create_agent", arguments: "{}" }));
+    assert.equal(events.length, 2, "unwrapping alone is not a schema coercion");
+  } finally { await f.close(); }
+});
+
+test("concurrent calls and sessions never share schemas, arguments or event counts", async () => {
+  const events: CoercionEvent[] = [];
+  const a = await fixture(standard, { firstRead: agentPreflight, onCoerced: e => events.push(e) });
+  const b = await fixture(standard, { onCoerced: e => events.push(e) });
+  try {
+    await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+      const f = i % 2 ? a : b;
+      const args = { settings: JSON.stringify({ id: i }) };
+      const reply = await post(f.proxy, call("create_agent", args, i));
+      assert.deepEqual(reply.body.result.echoed.arguments, i % 2 ? { settings: { id: i } } : args);
+    }));
+    assert.equal(a.seen.length, 6);
+    assert.equal(b.seen.length, 6);
+    assert.deepEqual(events, Array(6).fill({ tool: "create_agent", route: "direct", count: 1, paths: ["settings"] }));
+  } finally { await Promise.all([a.close(), b.close()]); }
+});
+
+test("failed reserialization forwards the original direct body once without reporting a change", async () => {
+  const events: CoercionEvent[] = [];
+  const f = await fixture(({ rpc }, res) => ok(res, rpc!.id, {}), {
+    firstRead: agentPreflight, onCoerced: e => events.push(e),
+  });
+  try {
+    // An extension outside the arguments exceeds JSON.stringify's stack, not the coercion budget.
+    const original = JSON.stringify(call("create_agent", { settings: "{}" })).slice(0, -1)
+      + ',"extension":' + "[".repeat(30000) + "0" + "]".repeat(30000) + "}";
+    assert.equal((await post(f.proxy, original)).status, 200);
+    assert.deepEqual(f.seen.map(entry => entry.body), [original]);
+    assert.deepEqual(events, []);
+  } finally { await f.close(); }
+});
+
+test("failed lists prevent forwarding; a throwing callback and a dropped call never cause retries", async () => {
+  let listsFail = true, callsFail = false;
+  const events: CoercionEvent[] = [];
+  const f = await fixture((entry, res, req) => {
+    if (entry.rpc?.method === "tools/list" && listsFail) return res.writeHead(503).end();
+    if (entry.rpc?.method === "tools/call" && callsFail) return res.destroy();
+    standard(entry, res, req);
+  }, { firstRead: agentPreflight, onCoerced: e => { events.push(e); throw Error("logger failed"); } });
+  try {
+    const args = { settings: "{}" };
+    const meta = call(TOOL_CALL, { name: "create_agent", arguments: args });
+    assert.equal((await post(f.proxy, meta)).body.error.code, -32603);
+    assert.equal(f.calls().length, 0);
+    assert.equal(events.length, 0);
+    listsFail = false;
+    for (callsFail of [false, true]) {
+      for (const message of [call("create_agent", args), meta]) {
+        const reply = await post(f.proxy, message);
+        assert.equal(reply.status, callsFail ? 502 : 200);
+        if (!callsFail) assert.deepEqual(reply.body.result.echoed.arguments, { settings: {} });
+      }
+    }
+    assert.equal(f.calls().length, 4);
+    assert.deepEqual(events.map(e => e.route), ["direct", "meta", "direct", "meta"]);
   } finally { await f.close(); }
 });
 

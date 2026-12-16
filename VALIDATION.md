@@ -1,5 +1,17 @@
 # Better Paseo Antigravity validation
 
+## 0.13.1 release: schema-guided JSON container argument coercion in Paseo MCP lazy proxy
+
+- With native lazy loading on `agy >= 1.5.26`, `call_mcp_tool` does not enforce nested tool schemas. The model sometimes sent `create_agent.settings` as a JSON string, which Paseo rejected because it expected an object.
+- The opt-in proxy compiles immutable, per-session coercion rules from all preflight pages. Only these rules are frozen: `tool_search` and `tool_call` still fetch the complete current tool list for search and membership checks. Direct calls make no extra list requests and preserve the original request bytes when unchanged.
+- A field is decoded once only when its schema excludes strings and the result is an allowed object or array. Ambiguous schemas, malformed JSON and double encoding are left alone. Exceeding any budget discards all changes: argument depth 16, local `$ref` depth 16, 2,048 visited nodes, 64 parse attempts, 1 MiB of cumulative UTF-8 input to those attempts, or 1,024 schema expansion steps. Separately, `parseCall` accepts a single JSON object encoded as a string in `tool_call.arguments` and strips only the top-level `toolSummary`.
+- Approval cards, live timeline updates and HTTP forwarding share the session's `coerce` function for all four ACP forms: native `call_mcp_tool` targeting a direct Paseo tool or `paseo.tool_call`, and legacy `mcp_paseo_<tool>` or `mcp_paseo_tool_call`. No schema coercion runs during `session/load` replay, for third-party servers, or when the proxy is off or fails to start.
+- Each forwarded call with conversions emits one `onCoerced` event. The log includes the session ID, tool, route, count and up to 16 paths of at most 64 characters each. Fixed schema keys remain visible; dynamic keys become `*` and array indices become `[]`. No argument values, dynamic keys or parser errors are logged. A throwing callback does not interrupt forwarding or trigger a retry.
+- Offline replay using real local Paseo MCP schemas (including `create_agent.json`) and all 17 recorded failures from `paseo.db`: 17/17 normalized as expected, with no further changes on a second pass. This was an offline check, not a live tool execution.
+- Both SDK suites exercised approval and execution through a mock ACP subprocess and a loopback MCP upstream. Allow forwarded the displayed arguments once even after a schema change during approval; deny made no upstream tool call. Replayed nested strings stayed strings.
+- macOS release checks (2026-12-15): `pnpm typecheck` and `git diff --check` passed. `pnpm test` (SDK `0.17.3`): 850 passed, 10 Windows-only skipped, 0 failed. `pnpm test:current` (SDK `0.20.3`): 885 passed, 10 Windows-only skipped, 0 failed.
+- Scope limits: no interactive desktop/mobile UI testing, live `agy` load testing or Windows CI during local release preparation. Local plugin reload verification is planned for the merge and release stage.
+
 ## 0.13.0 release: omit `antigravity.systemPrompt.append` on `session/load`
 
 - Fixes [#19](https://github.com/robbin/paseo-antigravity/issues/19): `vendor.sessionOpen` now mirrors the SDK's `readNativeSessionId` + truthiness branch (`persistence.data` is a non-null, non-array object with a non-empty string `sessionId`) and sends `_meta.antigravity.systemPrompt.append` only on `session/new`, omitting it on `session/load`.

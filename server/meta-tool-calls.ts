@@ -1,39 +1,36 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
-import { parseCall, TOOL_CALL } from "./mcp-tools";
+import type { McpProxy } from "./mcp-proxy";
+import { parseCall, TOOL_CALL, TOOL_SEARCH } from "./mcp-tools";
 
-/** How agy names the proxied call tool on the ACP wire. */
 const WIRE_PREFIX = "mcp_paseo_";
 const META_CALL = WIRE_PREFIX + TOOL_CALL;
+const WRAPPER = "call_mcp_tool";
 
-const record = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+type Args = Record<string, unknown>;
+const record = (value: unknown): Args | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Args) : undefined;
+
+interface Remembered {
+  wireName: string;
+  tool: string;
+  target?: string;
+  input?: Args;
+}
 
 /**
- * Presents a proxied `tool_call` as the Paseo tool it actually runs, in the timeline, in
- * history replay and on the approval card. It runs before the watch and the SDK so every
- * consumer sees the real tool.
- *
- * The caller decides per frame whether it may be restored. A session with the proxy owns
- * the name from before agy starts, so its updates and approvals are always restored. A
- * session without it is never touched live, approvals included; only its replayed history
- * rows are restored, so they stay readable after the setting is turned off.
- *
- * The input is read by the same `parseCall` the proxy forwards with, and the restored input
- * is exactly the arguments object the proxy will send: what is approved is what runs.
- * Targets are remembered per transport because a later update may omit name or rawInput.
+ * Restore proxy calls before the watch and SDK see them. History can still show
+ * real tool names with the proxy off, but only live frames get a session coercer.
+ * A sparse approval or update can omit both the name and the input.
  */
 export class MetaToolCalls {
-  private targets = new Map<string, string>();
-  // Separate from the legacy wire form. Keep the restored wrapper for sparse updates
-  // (including approvals), without ever substituting it for newly supplied bad input.
-  private wrapped = new Map<string, { target?: string; input?: Record<string, unknown> }>();
-  clear() { this.targets.clear(); this.wrapped.clear(); }
+  private calls = new Map<string, Remembered>();
+  constructor(private readonly servers: readonly string[] = []) {}
+  clear() { this.calls.clear(); }
 
   map(
     frame: AcpStreamMessage,
     restore: (sessionId: string, permission: boolean) => boolean,
+    coerce?: McpProxy["coerce"],
   ): AcpStreamMessage {
     const message = record(frame);
     const params = record(message?.params);
@@ -45,55 +42,69 @@ export class MetaToolCalls {
     if (!call || typeof call.toolCallId !== "string") return frame;
     if (!permission && !["tool_call", "tool_call_update"].includes(String(call.sessionUpdate)))
       return frame;
-    const key = JSON.stringify([params.sessionId, call.toolCallId]);
+
+    // Never reuse a normalized live input in replay, or vice versa.
+    const key = JSON.stringify([params.sessionId, call.toolCallId, !!coerce]);
+    const previous = this.calls.get(key);
+    const wireName = call.name === undefined ? previous?.wireName : call.name;
     const input = record(call.rawInput);
-    const previous = this.wrapped.get(key);
-    const wrapped = (call.name === "call_mcp_tool" || (call.name === undefined && previous !== undefined)) &&
-      ((input?.ServerName === "paseo" && input.ToolName === TOOL_CALL) ||
-        // Transport normalizes omitted approval input to null; both are sparse.
-        (previous !== undefined && call.rawInput == null));
-    if (!wrapped && call.name !== META_CALL && !(call.name === undefined && this.targets.has(key))) return frame;
+    const wrapped = wireName === WRAPPER;
+    // Transport normalizes omitted approval input to null. A newly supplied
+    // malformed or unrelated input must never inherit a former target.
+    let saved = call.rawInput == null && previous?.wireName === wireName ? previous : undefined;
+    if (!saved && previous) this.calls.delete(key);
+    if (typeof wireName !== "string") return frame;
+    const tool = wrapped
+      ? saved?.tool ?? (input?.ServerName === "paseo" ? input.ToolName : undefined)
+      : wireName.startsWith(WIRE_PREFIX) ? wireName.slice(WIRE_PREFIX.length) : undefined;
+    if (typeof tool !== "string" || !tool || tool === TOOL_SEARCH) return frame;
+    const meta = tool === TOOL_CALL;
+    if (!meta && !coerce) return frame;
     if (!restore(params.sessionId, permission)) return frame;
-    const options = permission && Array.isArray(params.options)
-      // A lasting grant or denial on the meta-tool would cover every tool behind it.
+
+    if (!saved) {
+      saved = { wireName, tool };
+      if (meta) {
+        const parsed = parseCall(wrapped ? input?.Arguments : input);
+        if (!("error" in parsed)) {
+          saved.target = parsed.name;
+          const args = coerce ? coerce(parsed.name, parsed.arguments).arguments : parsed.arguments;
+          saved.input = wrapped ? { ServerName: "paseo", ToolName: parsed.name, Arguments: args } : args;
+        }
+        // Remember even a malformed meta-call so sparse approvals cannot regain
+        // lasting grants. Legacy history only needs the target for sparse rows.
+        this.calls.set(key, wrapped || coerce ? saved : { wireName, tool, target: saved.target });
+      } else {
+        // E.g. mcp_paseo_create_agent could also be paseo_create's `agent`.
+        if (!wrapped && this.servers.some(server => server !== "paseo" && wireName.startsWith(`mcp_${server}_`)))
+          return frame;
+        const args = wrapped ? record(input?.Arguments) : input;
+        if (!args || !coerce) return frame;
+        const result = coerce(tool, args);
+        if (!result.changed) return frame;
+        saved.input = wrapped ? { ...input, Arguments: result.arguments } : result.arguments;
+        this.calls.set(key, saved);
+      }
+    }
+
+    const next: Args = { ...call };
+    if (saved.target !== undefined) {
+      const target = saved.target;
+      next.name = wrapped ? WRAPPER : WIRE_PREFIX + target;
+      if (typeof call.title === "string") next.title = wrapped
+        ? call.title.replace(/\btool_call\b/g, () => target)
+        : call.title.replaceAll(META_CALL, WIRE_PREFIX + target);
+    }
+    if (saved.input) {
+      if (!meta) next.name = wireName;
+      next.rawInput = saved.input;
+      if (call.args !== undefined) next.args = saved.input;
+    }
+    // A lasting grant or denial on the meta-tool would cover every tool behind it.
+    const options = meta && permission && Array.isArray(params.options)
       ? { options: params.options.filter((option) =>
           ["allow_once", "reject_once"].includes(String(record(option)?.kind))) }
       : {};
-
-    if (wrapped) {
-      const parsed = input ? parseCall(input.Arguments) : undefined;
-      const restored = parsed && !("error" in parsed)
-        ? { target: parsed.name, input: { ServerName: "paseo", ToolName: parsed.name, Arguments: parsed.arguments } }
-        : input ? {} : previous ?? {};
-      // Remember the shape even on a malformed call so sparse approval frames
-      // cannot regain lasting grants. Bad arguments never inherit an old target.
-      this.wrapped.set(key, restored);
-      const next: Record<string, unknown> = { ...call };
-      if (restored.target !== undefined) {
-        next.name = "call_mcp_tool";
-        next.rawInput = restored.input;
-        if (call.args !== undefined) next.args = restored.input;
-        if (typeof call.title === "string")
-          next.title = call.title.replace(/\btool_call\b/g, () => restored.target!);
-      }
-      return { ...message, params: { ...params, [field]: next, ...options } } as AcpStreamMessage;
-    }
-
-    const parsed = input ? parseCall(input) : undefined;
-    let target = input ? undefined : this.targets.get(key);
-    if (parsed && !("error" in parsed)) this.targets.set(key, (target = parsed.name));
-    // An unreadable call stays visible as the meta-tool it is, never as a guessed target.
-    const next: Record<string, unknown> = { ...call };
-    if (target !== undefined) {
-      const wireName = WIRE_PREFIX + target;
-      next.name = wireName;
-      if (typeof call.title === "string") next.title = call.title.replaceAll(META_CALL, wireName);
-      if (parsed && !("error" in parsed)) {
-        // Exactly what the proxy forwards; agy's toolSummary is never sent to a tool.
-        next.rawInput = parsed.arguments;
-        if (call.args !== undefined) next.args = parsed.arguments;
-      }
-    }
     return { ...message, params: { ...params, [field]: next, ...options } } as AcpStreamMessage;
   }
 }

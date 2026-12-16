@@ -314,7 +314,8 @@ export function provider(
           headers: "headers" in server ? server.headers : undefined,
           directTools: target.settings.directTools,
           signal: controller.signal,
-          // Tool names and counts only; never the session's address or credentials.
+          // Tool names, counts and redacted schema paths only; never arguments or credentials.
+          onCoerced: event => console.log("[antigravity:mcp-proxy:coerced]", JSON.stringify({ sessionId, ...event })),
           onExposure: exposure => console.log("[antigravity:mcp-proxy]", JSON.stringify({ sessionId, ...exposure })),
           onShadowed: names => mcpProxyNotice(sessionId,
             `A Paseo tool named ${names.join(" and ")} appeared after this session started and is hidden in it. Reconnect the session to use it.`),
@@ -599,7 +600,7 @@ export function provider(
                   if (started.proxy) {
                     reservation.proxy = started.proxy;
                     const paseo = open.config.mcpServers.paseo;
-                    sent = scope.run({ ...context, metaTools: "proxy", request: reservation },
+                    sent = scope.run({ ...context, metaTools: "proxy", coerceToolArgs: started.proxy.coerce, request: reservation },
                       () => core.send({ ...open,
                         config: { ...open.config, mcpServers: { ...open.config.mcpServers,
                           paseo: { ...paseo, url: started.proxy!.url, headers: started.proxy!.headers } } },
