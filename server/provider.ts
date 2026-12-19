@@ -344,8 +344,9 @@ export function provider(
         toolCallTimeline(call, context) {
           const result = vendor.toolCallTimeline(call, context);
           const transport = scope.getStore()?.transport;
-          if (transport && transports.get(context.sessionId) === transport)
-            transport.watch.toolTimeline(call.id, !result ? "ordinary" : result.items.length ? "todo" : "hidden");
+          const native = transport?.watch.sdkNativeSessionId;
+          if (native && transport && transports.get(context.sessionId) === transport)
+            transport.watch.toolTimeline(native, call.id, !result ? "ordinary" : result.items.length ? "todo" : "hidden");
           return result;
         },
       };
@@ -546,14 +547,14 @@ export function provider(
             watch.endTurn(e.turnId, e.state);
           }
         }
-        if (e.type === "timeline.item") {
+        if (e.type === "timeline.item" && e.item.type === "tool_call") {
           const transport = transports.get(e.sessionId);
           const origin = scope.getStore()?.transport;
           const watch = !origin || origin === transport ? transport?.watch : undefined;
-          if (e.item.type === "todo" && watch?.turn) watch.turn.todo = true;
-          if (e.item.type === "tool_call") {
-            if (e.item.status !== "canceled") watch?.toolPublished(e.item.callId);
-            if (["completed", "failed", "canceled"].includes(e.item.status)) watch?.finishTool(e.item.callId);
+          const native = watch?.sdkNativeSessionId;
+          if (native && watch) {
+            if (e.item.status !== "canceled") watch.toolPublished(native, e.item.callId);
+            if (["completed", "failed", "canceled"].includes(e.item.status)) watch.finishTool(native, e.item.callId);
           }
         }
         if (!recovery.event(e, wireStopReason)) emit(e);

@@ -10,11 +10,11 @@ import { provider } from "../server/provider.ts";
 // Distinguish the two pinned test suites independently of the rows being asserted.
 const current = "parseMcpToolName" in acp;
 
-async function setup(t: test.TestContext, restore = false, recovery = false) {
+async function setup(t: test.TestContext, restore = false, recovery = false, loadScenario = "") {
   const c = await provider({ checkVersion: async () => "1.6.0",
     limits: { startup: 3000, cancel: 250, stall: 150 }, recovery: { enabled: recovery, backoffBaseMs: 0 },
   }).connect({ versions: [1], capabilities: ["prompt.message", "session.persistence"],
-    launch: { command: process.execPath, args: [fileURLToPath(new URL("./update-steps-fixture.mjs", import.meta.url))], env: {} } });
+    launch: { command: process.execPath, args: [fileURLToPath(new URL("./update-steps-fixture.mjs", import.meta.url))], env: { LOAD_SCENARIO: loadScenario } } });
   t.after(() => c.close());
   const events: ProviderEvent[] = [];
   c.onEvent(event => events.push(event));
@@ -49,6 +49,37 @@ const todos = (events: ProviderEvent[]) => events.flatMap(e =>
 const tools = (events: ProviderEvent[]) => events.flatMap(e =>
   e.type === "timeline.item" && e.item.type === "tool_call" ? [e.item] : []);
 const notices = (events: ProviderEvent[]) => events.flatMap(e => e.type === "session.notice" ? [e.notice.id] : []);
+
+test("Stop after an autonomous post-load step never times out the immediate next turn", async t => {
+  const h = await setup(t, true, false, "orphan");
+  await h.wait(0, e => e.type === "timeline.item" && e.item.type === "assistant_message");
+  assert.equal(tools(h.events).some(item => item.callId === "autonomous"), !current);
+  for (const action of ["wait-first", "wait-next"]) {
+    const from = await h.send(action);
+    await h.wait(from, e => e.type === "timeline.item" && e.item.type === "assistant_message" && e.item.text === action);
+    if (action === "wait-next") {
+      await sleep(650); // more than two wire cancellation deadlines
+      assert.ok(!h.events.some(e => e.type === "session.runtime_failed" || e.type === "session.closed" ||
+        (e.type === "session.turn" && e.state === "failed")));
+    }
+    await h.c.send({type:"session.interrupt", sessionId:"s", requestId:action});
+    await h.wait(from, e => e.type === "request.completed" && e.requestId === action);
+    await h.wait(from, e => e.type === "session.turn" && e.state === "canceled");
+  }
+  assert.equal((await h.complete("text")).some(e => e.type === "session.runtime_failed"), false);
+});
+
+test("a sparse post-load todo terminal cannot retire another native session's live command", async t => {
+  const h = await setup(t, true, true, "collision");
+  await h.wait(0, e => e.type === "timeline.item" && e.item.type === "assistant_message");
+  assert.deepEqual(tools(h.events).filter(item => item.callId === "dup").map(item => item.status), ["running", "completed"]);
+  assert.equal(todos(h.events).length, current ? 1 : 0);
+  const from = await h.send("silent");
+  await h.wait(from, e => e.type === "session.turn" && e.state === "started");
+  await sleep(650);
+  assert.deepEqual(notices(h.events), []);
+  assert.ok(!h.events.slice(from).some(e => e.type === "session.turn" && e.state !== "started"));
+});
 
 test("live and replay merge sparse update_steps, share the ACP plan ID and can clear it", async t => {
   const h = await setup(t, true);
@@ -102,6 +133,9 @@ test("an unfinished hidden step settles at end_turn; baseline keeps its ordinary
   await h.wait(from, e => e.type === "session.turn" && e.state === "completed");
   assert.deepEqual(tools(h.events), []);
   assert.deepEqual(notices(h.events), ["antigravity-empty"], "suppression alone is not output");
+  const late = await h.complete("late-echo");
+  assert.equal(todos(late).length, 1);
+  assert.deepEqual(notices(late), ["antigravity-empty"], "a retired step is not this turn's reply");
   await stopTwice(h);
 });
 

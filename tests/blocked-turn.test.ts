@@ -36,7 +36,7 @@ test("blocked notice uses wire order, not timestamps or trailingText, and preser
   text(300_020);
   assert.deepEqual(w.check(700_000), {});
   assert.equal(w.turn!.canceled, false);
-  w.finishTool("cmd", 700_000);
+  w.finishTool("s", "cmd", 700_000);
   assert.deepEqual(w.check(800_000), {}, "the background guard is still active");
   w.endTurn("one");
   assert.equal(w.canContinue(), false);

@@ -69,6 +69,8 @@ interface Tool {
   textsAtStart?: number;
   status: string;
   detached: boolean;
+  // Last SDK presentation, independent of whether a turn owns this call.
+  hidden: boolean;
   name?: string;
   kind?: string;
   turn?: Turn;
@@ -109,6 +111,11 @@ function isBareCompactPrompt(prompt: unknown): boolean {
 export class Watch {
   private calls = new Map<Id, Call>();
   private sessions = new Map<string, Session>();
+  // The SDK filters notifications by the ID it loads or receives from new.
+  // Its timeline events carry only the host ID. Never infer the native ID
+  // from the most recent incoming frame, which may belong to another session.
+  private sdkSessionId?: string;
+  get sdkNativeSessionId() { return this.sdkSessionId; }
   /** True while `session/load` history for this native session is still being replayed. */
   replaying(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.replay === true;
@@ -275,8 +282,8 @@ export class Watch {
     // A fully suppressed row gets no synthetic terminal from the SDK. Do
     // this before testing clean cancellation, never retire other open work.
     if (s) {
-      for (const [id, row] of s.turnRows)
-        if (row.hidden && s.tools.get(id)?.turn === t) this.retireTool(s, id);
+      for (const [id, tool] of s.tools)
+        if (tool.hidden && (!tool.turn || tool.turn === t || s.cancelTools.has(id))) this.retireTool(s, id);
     }
     for (const session of this.sessions.values()) session.turnRows.clear();
     if (normalized === "completed" && t.nativeSessionId && t.stopReason === "end_turn" &&
@@ -346,18 +353,25 @@ export class Watch {
   }
   /** Called only by the SDK timeline hook, after sparse snapshots are merged.
    * A later fallback (failed/malformed or renamed) restores the normal row. */
-  toolTimeline(id: string, result: "hidden" | "todo" | "ordinary") {
-    const t = this.turn;
-    if (!t?.nativeSessionId) return;
-    const row = this.sessions.get(t.nativeSessionId)?.turnRows.get(id);
-    if (!row) return;
+  toolTimeline(native: string, id: string, result: "hidden" | "todo" | "ordinary") {
+    const s = this.sessions.get(native);
+    if (!s || s.replay) return;
+    const tool = s.tools.get(id);
+    if (tool) {
+      tool.hidden = result === "hidden";
+      // An idle cancel can reach the pipe before the SDK processes its snapshot.
+      if (tool.hidden && s.cancelTools.has(id) && this.turn?.nativeSessionId !== native)
+        this.retireTool(s, id);
+    }
+    const t = this.turn, row = s.turnRows.get(id);
+    if (!row || t?.nativeSessionId !== native) return;
     row.hidden = result !== "ordinary";
-    if (result === "todo") t.resumed = true;
+    if (result === "todo") t.todo = t.resumed = true;
   }
   /** Only published tools owned by this wire turn are evidence for Recovery. */
-  toolPublished(id: string) {
+  toolPublished(native: string, id: string) {
     const t = this.turn;
-    if (t?.nativeSessionId && this.sessions.get(t.nativeSessionId)?.turnRows.has(id)) t.resumed = true;
+    if (t?.nativeSessionId === native && this.sessions.get(native)?.turnRows.has(id)) t.resumed = true;
   }
   // Compare wire order with final presentation. A todo cannot conceal an
   // unanswered tool or undo a reply to an earlier one.
@@ -369,10 +383,9 @@ export class Watch {
     return false;
   }
   /** A completed turn can preserve background tools. Only actual tool terminal events retire them. */
-  finishTool(id: string, now = Date.now()) {
-    const native = this.turn?.nativeSessionId;
-    for (const [sid, s] of this.sessions)
-      if ((!native || sid === native) && !s.replay && s.tools.has(id)) this.retireTool(s, id);
+  finishTool(native: string, id: string, now = Date.now()) {
+    const s = this.sessions.get(native);
+    if (s && !s.replay && s.tools.has(id)) this.retireTool(s, id);
     this.reconcileRecovery(now);
   }
   /** Reset pre-suspension clocks, including the final timer slice, but preserve fresh post-wake work. */
@@ -404,8 +417,10 @@ export class Watch {
       if (typeof m.method === "string" && id !== undefined) {
         this.calls.set(id, { method: m.method, session: sid, at: now,
           turn: m.method === "session/prompt" ? this.turn : undefined });
-        if (m.method === "session/load" && sid)
+        if (m.method === "session/load" && sid) {
+          this.sdkSessionId = sid;
           this.session(sid).replay = true;
+        }
         if (m.method === "session/prompt" && sid) {
           if (this.turn) {
             this.turn.nativeSessionId = sid;
@@ -428,9 +443,11 @@ export class Watch {
         // target's first deadline; newly targeted work receives its own deadline.
         for (const id of s.prompts)
           if (!s.cancelPrompts.has(id)) s.cancelPrompts.set(id, now);
-        for (const [id, tool] of s.tools)
-          if (!tool.detached && !s.cancelTools.has(id))
-            s.cancelTools.set(id, now);
+        for (const [id, tool] of s.tools) {
+          // Without a matching turn there will be no SDK settlement event.
+          if (tool.hidden && this.turn?.nativeSessionId !== sid) this.retireTool(s, id);
+          else if (!tool.detached && !s.cancelTools.has(id)) s.cancelTools.set(id, now);
+        }
         // Restored approvals may have no active prompt or live tool at all.
         for (const id of s.approvals)
           if (!s.cancelApprovals.has(id)) s.cancelApprovals.set(id, now);
@@ -449,6 +466,10 @@ export class Watch {
     if (!m.method && id !== undefined) {
       const call = this.calls.get(id);
       this.calls.delete(id);
+      if (call?.method === "session/new") {
+        const native = record(m.result).sessionId;
+        this.sdkSessionId = typeof native === "string" ? native : undefined;
+      }
       if (call?.method === "session/load" && call.session)
         this.session(call.session).replay = false;
       if (call?.method === "session/prompt" && call.session) {
@@ -539,6 +560,9 @@ export class Watch {
     if (turn && messageOwned && u.sessionUpdate === "agent_thought_chunk" &&
         content.type === "text" && typeof content.text === "string" && content.text.trim())
       turn.resumed = true;
+    // Both native plans and transformed tools publish acp-plan. Count each
+    // at its source so a retired tool's late todo cannot answer this turn.
+    if (turn && u.sessionUpdate === "plan" && Array.isArray(u.entries)) turn.todo = true;
     if (turn && u.sessionUpdate === "compaction_update") {
       if (this.blocked) this.blocked.compacting = !["completed", "failed", "cancelled", "canceled"].includes(String(u.status));
       if (u.status === "completed") turn.compacted = true;
@@ -554,6 +578,7 @@ export class Watch {
       const tool: Tool = {
         name,
         kind,
+        hidden: old?.hidden ?? false,
         turn: old ? old.turn : turn, // Carry-over tools retain their original owner.
         textsAtStart: old ? old.textsAtStart : turn?.textSequence,
         status:

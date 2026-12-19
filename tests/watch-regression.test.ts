@@ -51,7 +51,7 @@ test("SDK terminalization clears ghost tools and ignores their late echoes", () 
   prompt(w);
   tool(w);
   response(w);
-  w.finishTool("old");
+  w.finishTool("s", "old");
   tool(w, "in_progress", 4);
   assert.deepEqual(w.check(40), {});
   prompt(w, 2, 50);
@@ -113,7 +113,7 @@ test("SDK terminal event after cancellation clears ghost tools", () => {
   prompt(w);
   tool(w);
   response(w, 1, "cancelled", 2);
-  w.finishTool("old"); // SDK terminalizeTransientItems emits the canceled tool.
+  w.finishTool("s", "old"); // SDK terminalizeTransientItems emits the canceled tool.
   assert.deepEqual(w.check(40), {});
   prompt(w, 2, 50);
   assert.deepEqual(w.check(201), {});
@@ -130,7 +130,7 @@ test("SDK terminal event after RPC error clears ghost tools", () => {
     { jsonrpc: "2.0", id: 1, error: { code: -1, message: "fixture" } },
     2,
   );
-  w.finishTool("old"); // Failed turn has an explicit SDK tool terminal event.
+  w.finishTool("s", "old"); // Failed turn has an explicit SDK tool terminal event.
   prompt(w, 2, 50);
   assert.deepEqual(w.check(201), {});
   cancel(w, 202);

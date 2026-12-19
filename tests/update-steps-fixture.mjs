@@ -28,8 +28,20 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   const m = JSON.parse(line), reply = result => send({ id: m.id, result });
   if (m.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
   if (m.method === "session/new" || m.method === "session/load") {
-    if (m.method === "session/load") mixed("history");
+    const scenario = process.env.LOAD_SCENARIO;
+    if (m.method === "session/load" && !scenario) mixed("history");
     reply(m.method === "session/load" ? {} : { sessionId: "native" });
+    if (m.method === "session/load" && scenario) {
+      if (scenario === "orphan") start("autonomous");
+      if (scenario === "collision") {
+        send({ method: "session/update", params: { sessionId: "other", update: {
+          sessionUpdate: "tool_call", toolCallId: "dup", title: "Command", name: "run_command", status: "in_progress",
+        } } });
+        update({ sessionUpdate: "tool_call", toolCallId: "dup", title: "Tool", status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "dup", name: "update_steps", rawInput: input, status: "completed" });
+      }
+      text("Autonomous updates delivered");
+    }
     return update({ sessionUpdate: "available_commands_update", availableCommands: [] });
   }
   if (m.method === "session/close") return reply({});
@@ -48,6 +60,12 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     setTimeout(() => { complete("continuation"); end(); }, 250);
     return;
   }
+  if (action.startsWith("wait-")) {
+    pending = m.id;
+    text(action);
+    return;
+  }
+  if (action === "late-echo") { complete("unfinished"); return end(); }
   if (action === "silent") {
     recovering = true;
     pending = m.id;

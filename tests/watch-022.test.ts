@@ -55,7 +55,7 @@ test("canceled old tool ending cannot target a later tool or prompt", () => {
   prompt(w, 2, 3000);
   tool(w, "new", 3500);
   reply(w, 1, 4000);
-  w.finishTool("old");
+  w.finishTool("s", "old");
   assert.equal(w.check(7000).failure, undefined);
   assert.equal(w.check(1000000).failure, undefined);
 });
@@ -66,7 +66,7 @@ test("prompt reply alone cannot discharge a canceled tool target", () => {
   cancel(w, 2000);
   reply(w, 1, 4000);
   assert.ok(w.check(7000).failure);
-  w.finishTool("1");
+  w.finishTool("s", "1");
   assert.equal(w.check(7001).failure, undefined);
 });
 test("post-rollback fresh cancellation preserves its deadline", () => {

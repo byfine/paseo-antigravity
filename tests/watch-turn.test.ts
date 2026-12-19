@@ -53,7 +53,7 @@ test("replay echoes, synthetic completion, carry-over and other sessions do not 
   tool(w, "carry", "in_progress");
   prompt(w, 2);
   tool(w, "history", "completed"); tool(w, "carry", "completed"); tool(w, "autonomous", "completed");
-  tool(w, "synthetic", "pending"); w.finishTool("synthetic"); tool(w, "synthetic", "completed");
+  tool(w, "synthetic", "pending"); w.finishTool("s", "synthetic"); tool(w, "synthetic", "completed");
   tool(w, "cancelled", "cancelled");
   update(w, {sessionUpdate:"agent_message_chunk",content:{type:"text",text:"other"}}, "other");
   assert.equal(w.turn!.results, 0);

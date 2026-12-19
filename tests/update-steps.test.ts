@@ -22,8 +22,75 @@ function wire(t: test.TestContext) {
     frame("in", { id, result: { stopReason: cancel ? "cancelled" : "end_turn" } }, 3);
     w.endTurn(String(id), cancel ? "canceled" : "completed");
   };
-  return { w, start, tool, end };
+  return { w, start, tool, end, frame };
 }
+
+test("only the load request or correlated new response identifies a transport's SDK session", t => {
+  const { w, frame, tool } = wire(t);
+  tool("other", "dup");
+  assert.equal(w.sdkNativeSessionId, undefined);
+  frame("out", { id: 8, method: "session/new", params: {} }, 2);
+  frame("in", { id: 9, result: { sessionId: "other" } }, 3);
+  assert.equal(w.sdkNativeSessionId, undefined);
+  frame("in", { id: 8, result: { sessionId: "native" } }, 4);
+  tool("other", "dup");
+  assert.equal(w.sdkNativeSessionId, "native");
+  w.finishTool("native", "dup");
+  assert.equal(w.canContinue(), false);
+  w.finishTool("other", "dup");
+  assert.equal(w.canContinue(), true);
+
+  const restored = wire(t);
+  restored.frame("out", { id: 1, method: "session/load", params: { sessionId: "restore" } }, 0);
+  assert.equal(restored.w.sdkNativeSessionId, "restore");
+  restored.frame("in", { id: 1, result: {} }, 1);
+  restored.tool("other", "dup");
+  assert.equal(restored.w.sdkNativeSessionId, "restore");
+});
+
+for (const delayed of [false, true])
+test(`idle cancel releases only confirmed hidden targets (delayed hook=${delayed})`, t => {
+  const { w, frame, tool } = wire(t);
+  tool("a", "dup");
+  tool("b", "dup", "run_command");
+  tool("a", "fallback");
+  w.toolTimeline("a", "fallback", "hidden");
+  w.toolTimeline("a", "fallback", "ordinary");
+  if (!delayed) w.toolTimeline("a", "dup", "hidden");
+  frame("out", { method: "session/cancel", params: { sessionId: "a" } }, 2);
+  if (delayed) w.toolTimeline("a", "dup", "hidden");
+  assert.match(w.check(52).failure!, /cancel request/, "fallback still requires a terminal");
+  w.finishTool("a", "fallback", 53);
+  assert.deepEqual(w.check(54), {});
+  assert.equal(w.canContinue(), false);
+  w.finishTool("b", "dup", 55);
+  assert.equal(w.canContinue(), true);
+});
+
+test("Stop also settles a carried tool that became hidden after its original turn", t => {
+  const { w, start, tool, end } = wire(t);
+  start("a", 1);
+  tool("a", "late-name", "unknown");
+  end("a", 1, false);
+  w.toolTimeline("a", "late-name", "hidden");
+  start("a", 2);
+  end("a", 2, true);
+  assert.deepEqual(w.check(52), {});
+  assert.equal(w.canContinue(), true);
+});
+
+test("autonomous hidden calls guard live work, but never answer it or survive its settlement", t => {
+  const { w, start, tool, end } = wire(t);
+  tool("a", "dup");
+  w.toolTimeline("a", "dup", "hidden");
+  tool("a", "dup"); // sparse wire updates must not drop the SDK decision
+  start("a", 1);
+  w.toolPublished("a", "dup");
+  assert.deepEqual(w.turnProgress("1"), { resumed: false, progress: false });
+  assert.deepEqual(w.check(101), {});
+  end("a", 1, false);
+  assert.equal(w.canContinue(), true);
+});
 
 for (const cancel of [false, true])
 test(`settlement retires only the hidden call in its own native session (cancel=${cancel})`, t => {
@@ -35,15 +102,15 @@ test(`settlement retires only the hidden call in its own native session (cancel=
   start("second", 2);
   tool("second", "shared");
   tool("second", "visible", "run_command");
-  w.toolTimeline("shared", "hidden");
+  w.toolTimeline("second", "shared", "hidden");
   assert.deepEqual(w.turnProgress("2"), { resumed: false, progress: false });
   end("second", 2, cancel);
   assert.equal(w.canContinue(), false);
   if (cancel) assert.match(w.check(52).failure!, /cancel request/, "the real command still needs its terminal");
-  w.finishTool("visible", 53);
+  w.finishTool("second", "visible", 53);
   assert.deepEqual(w.check(104), {}, "hidden Stop target must not time out");
   assert.equal(w.canContinue(), false, "the other native session still owns its identically named tool");
-  w.finishTool("shared", 105);
+  w.finishTool("first", "shared", 105);
   assert.equal(w.canContinue(), true);
 });
 
@@ -52,8 +119,8 @@ test(`incomplete step with ${decision} presentation at Stop settlement`, t => {
   const { w, start, tool, end } = wire(t);
   start("s", 1);
   tool("s", "step");
-  if (decision !== "no-hook") w.toolTimeline("step", "hidden");
-  if (decision === "ordinary") w.toolTimeline("step", "ordinary");
+  if (decision !== "no-hook") w.toolTimeline("s", "step", "hidden");
+  if (decision === "ordinary") w.toolTimeline("s", "step", "ordinary");
   assert.equal(w.canContinue(), false);
   end("s", 1, true);
   if (decision === "hidden") {
@@ -63,7 +130,7 @@ test(`incomplete step with ${decision} presentation at Stop settlement`, t => {
     assert.deepEqual(w.check(100), { stall: "2" });
   } else {
     assert.match(w.check(52).failure!, /cancel request/);
-    w.finishTool("step", 53);
+    w.finishTool("s", "step", 53);
     assert.equal(w.canContinue(), true);
   }
 });
