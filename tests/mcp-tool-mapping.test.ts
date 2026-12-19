@@ -83,5 +83,8 @@ test("Paseo calls in history remain identifiable without a live MCP configuratio
 
 test("ordinary native tools are not treated as MCP calls", () => {
   const source = call({ name: "invoke_subagent", input: { task: "hello" } });
-  assert.equal(mapToolCall(source, { sessionId: "s", mcpServerNames: ["test"] }), source);
+  const mapped: McpCall = mapToolCall(source, { sessionId: "s", mcpServerNames: ["test"] });
+  assert.equal(mapped.name, source.name);
+  assert.equal(mapped.mcp, undefined);
+  assert.equal(mapped.detail?.type, "plain_text");
 });

@@ -7,13 +7,43 @@ let prompt;
 readline.createInterface({ input: process.stdin }).on("line", line => {
   const m = JSON.parse(line), reply = result => send({ id: m.id, result });
   if (m.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
-  if (m.method === "session/new" || m.method === "session/load") {
+  if (m.method === "session/load") {
+    // One pipe write, no quiet gap between anonymous history and live work.
+    const u = update => ({ method: "session/update", params: { sessionId: "native", update } });
+    const text = text => u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+    process.stdout.write([
+      text("history"), { id: m.id, result: { modes } }, text("live "), text("reply"),
+      u({ sessionUpdate: "tool_call", toolCallId: "live-tool", title: "Live tool", status: "completed" }),
+      u({ sessionUpdate: "available_commands_update", availableCommands: [] }),
+    ].map(frame => JSON.stringify({ jsonrpc: "2.0", ...frame })).join("\n") + "\n");
+    return;
+  }
+  if (m.method === "session/set_mode") return setTimeout(() => reply({}), 100);
+  if (m.method === "session/new") {
     reply({ sessionId: "native", modes });
     return update({ sessionUpdate: "available_commands_update", availableCommands: [] });
   }
   if (m.method === "session/close") return reply({});
   if (m.method === "session/prompt") {
     const scenario = JSON.parse(m.params.prompt[0].text);
+    if (scenario.echo) {
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(m.params.prompt) } });
+      return reply({ stopReason: "end_turn" });
+    }
+    if (scenario.timer) {
+      const rawInput = { DurationSeconds: 1, TimerCondition: "any" };
+      update({ sessionUpdate: "tool_call", toolCallId: "timer", title: "Timer", name: "schedule",
+        kind: "execute", rawInput, status: "in_progress" });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Waiting" } });
+      if (scenario.timer === "deferred") reply({ stopReason: "end_turn" });
+      setTimeout(() => {
+        update({ sessionUpdate: "tool_call_update", toolCallId: "timer", status: "completed", rawOutput: "elapsed" });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Timer fired" } });
+        update({ sessionUpdate: "usage_update", used: 1, size: 100 });
+        if (scenario.timer === "pending") reply({ stopReason: "end_turn" });
+      }, rawInput.DurationSeconds * 1000);
+      return;
+    }
     if (scenario.relay) {
       prompt = m.id;
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Parent " } });

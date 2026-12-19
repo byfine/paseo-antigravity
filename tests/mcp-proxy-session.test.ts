@@ -210,6 +210,37 @@ const untouched = (h: Awaited<ReturnType<typeof setup>>, agent = "agent-1") => [
   { type: "http", name: "after", url: "http://127.0.0.1:9/elsewhere", headers: [{ name: "X-Other", value: "1" }] },
 ];
 
+for (const enabled of [false, true])
+  test(`native subagent cards and same-name MCP history survive proxy toggle (live=${enabled})`, { timeout: 15000 }, async t => {
+    const h = await setup({ store: { enabled }, scenario: "subagent-cards", tools: ["create_agent", "send_message"] });
+    t.after(() => h.close());
+    await h.c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip", config: h.config() });
+    const opened = await h.wait(e => e.type === "session.opened");
+    assert.ok(opened.type === "session.opened");
+    await h.wait(e => e.type === "session.ready");
+    await prompt(h);
+    await h.wait(e => e.type === "session.turn" && e.state === "completed");
+    await h.c.send({ type: "session.close", sessionId: "s", requestId: "close" });
+    await h.wait(e => e.type === "session.closed");
+    h.state!.enabled = !enabled;
+    await h.c.send({ type: "session.open", sessionId: "r", requestId: "load", history: "replay",
+      persistence: opened.persistence, config: h.config() });
+    await h.wait(e => e.type === "session.ready" && e.sessionId === "r");
+    for (const sessionId of ["s", "r"]) {
+      const items = h.rows.flatMap(e => e.type === "timeline.item" && e.sessionId === sessionId &&
+        e.item.type === "tool_call" ? [e.item] : []);
+      for (const name of ["invoke_subagent", "send_message", "manage_subagents", "define_subagent"]) {
+        const card = items.find(item => item.name === name && item.status !== "running");
+        assert.ok(card?.detail.type === "plain_text", name);
+        assert.equal(card.detail.icon, "bot");
+      }
+      const mcp = items.find(item => item.callId === "call-1");
+      assert.equal(mcp?.name, enabled || sessionId === "r" ? "paseo.send_message" : "paseo.tool_call");
+      assert.equal(mcp?.detail.type, "unknown");
+      assert.doesNotMatch(JSON.stringify(items), /PRIVATE_SYSTEM|SystemPrompt/);
+    }
+  });
+
 for (const store of [undefined, { enabled: false }])
   test(`session/new and session/load are untouched when the proxy is ${store ? "off" : "not configured"}`, { timeout: 15000 }, async () => {
     const h = await setup({ store });

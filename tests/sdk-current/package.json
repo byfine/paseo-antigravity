@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@getpaseo/plugin": "0.20.3",
-    "@getpaseo/client": "0.20.3",
-    "@getpaseo/protocol": "0.20.3",
+    "@getpaseo/plugin": "0.22.0",
+    "@getpaseo/client": "0.22.0",
+    "@getpaseo/protocol": "0.22.0",
     "react": "19.1.0",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   }
 }

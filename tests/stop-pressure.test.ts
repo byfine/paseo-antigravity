@@ -86,7 +86,11 @@ for (const mode of ["blocked", "resume", "deferred"]) {
       if (!resume) {
         await sleep(1100);
         assert.ok(!events.some(e=>e.type==="session.runtime_failed"),"rejected Stop must roll back");
-        assert.equal(log.mock.calls.filter(c=>c.arguments[0]==="[antigravity:quiet]").length,1);
+        const quiet = log.mock.calls.filter(c => c.arguments[0] === "[antigravity:quiet]")
+          .map(c => JSON.parse(c.arguments[1] as string));
+        assert.equal(quiet.length, 1);
+        assert.equal(quiet[0].trailingText, false);
+        assert.deepEqual(quiet[0].openToolNames, deferred ? ["other"] : []);
         assert.ok(!events.some(e=>e.type==="session.notice"),"quiet diagnostics must not create timeline notices");
       }
       await c.send({type:"session.interrupt",sessionId:"s",requestId:"stop"});

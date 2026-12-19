@@ -1,11 +1,18 @@
 // Content-free transport observations. No protocol payload or raw errors are retained.
 const methods = new Set(["initialize", "session/new", "session/load", "session/prompt",
   "session/cancel", "session/set_mode", "session/set_config_option", "session/close"]);
+// Classify at the log boundary: arbitrary MCP names (even names containing
+// an allowed token) and missing names all share one content-free category.
+function toolCategory(name: string | undefined) {
+  return name === "run_command" || name === "invoke_subagent" || name === "schedule" ? name : "other";
+}
 let nextTransportId = 0;
 export interface ActivityCounts {
   openPrompts: number; openTools: number; approvals: number;
   backgroundTasks?: number; backgroundTurnTasks?: number; backgroundTransportTasks?: number;
   recoveryBlockedBy?: string[];
+  trailingText?: boolean;
+  openToolNames?: readonly (string | undefined)[];
 }
 export class Activity {
   private readonly transportId = ++nextTransportId;
@@ -60,7 +67,11 @@ export class Activity {
       case "permission": l.approval++; break;
       case "compaction_update": case "compaction_summary_chunk": l.compaction++; break;
       case "response": l.responses++; break;
+      default: return;
     }
+    // Only live inbound progress starts a new quiet interval. Successful
+    // writes still advance the activity clock but cannot prove receipt.
+    l.reported = false;
   }
   resume(rebase: (at: number) => number) {
     for (const stop of this.stops.values()) stop.at = rebase(stop.at);
@@ -94,6 +105,8 @@ export class Activity {
         lastWriteCompletedAgeMs: age(l.lastWrite),
         pendingWrite: this.pending?.method ?? null, pendingWriteAgeMs: age(this.pending?.at),
         openPrompts: counts.openPrompts, openTools: counts.openTools, approvals: counts.approvals,
+        trailingText: counts.trailingText ?? false,
+        openToolNames: [...new Set(counts.openToolNames?.map(toolCategory))].sort(),
         backgroundTasks: counts.backgroundTasks ?? 0,
         backgroundTurnTasks: counts.backgroundTurnTasks ?? 0,
         backgroundTransportTasks: counts.backgroundTransportTasks ?? 0,

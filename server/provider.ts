@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import type {
@@ -19,7 +20,7 @@ import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
 import { prepareWindowsHelper, WindowsHelperError } from "./windows-job";
-import { createCatalogCacheKey, getCatalogCacheKey } from "./catalog-cache-key";
+import { createCatalogCacheKey, getCatalogCacheKey, invalidCatalogCwd } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
@@ -33,6 +34,8 @@ import { ambiguousServer } from "./mcp-tools";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
 interface RequestState {
+  type: ProviderInput["type"];
+  cancelling?: boolean;
   failure?: string;
   sessionId?: string;
   /** A `session.open` that has not settled; "proxied" when it may get the Paseo MCP proxy. */
@@ -48,6 +51,8 @@ interface ProxyStart {
   /** Paseo itself has a tool named like a meta-tool. */
   upstreamOwnsNames?: boolean;
 }
+// Added after our minimum SDK. Only negotiated connections accept this input.
+type Cancel = { type: "request.cancel"; requestId: string };
 type SessionOpen = Extract<ProviderInput, { type: "session.open" }>;
 
 export function provider(
@@ -70,6 +75,7 @@ export function provider(
     statusTimeoutMs?: number;
     // Explicit dependency injection for mock executables, never a daemon setting.
     checkVersion?: typeof checkCliVersion;
+    runAcpProvider?: typeof runAcpProvider;
     prepareHelper?: () => Promise<unknown>;
   } = {},
 ): ProviderRegistration {
@@ -191,7 +197,7 @@ export function provider(
       if (!request.launch) throw new Error("Missing official CLI launch configuration.");
       const launch = request.launch;
       await (testOptions.checkVersion ?? checkCliVersion)(launch);
-      const scope = new AsyncLocalStorage<Context & { request?: RequestState }>();
+      const scope = new AsyncLocalStorage<Context & { request?: RequestState; transport?: OwnedTransport }>();
       const owned = new Set<OwnedTransport>();
       const proxies = new Set<McpProxy>();
       const releaseProxy = (proxy: McpProxy) => {
@@ -265,12 +271,13 @@ export function provider(
           maxContinuations: testOptions.recovery?.maxContinuations ?? STALL_RECOVERY_DEFAULTS.maxContinuations,
         };
       };
+      const pending = (sessionId: string) => (replacements.get(sessionId)?.size ?? 0) > 0 ||
+        [...requests.values()].some(r => r.sessionId === sessionId);
       const recovery = new Recovery({
         transport: sessionId => transports.get(sessionId),
         // Do not enqueue an automatic prompt behind configure/open/close work in
         // the SDK mutation lane: an admitted queued prompt cannot be retracted.
-        pending: sessionId => (replacements.get(sessionId)?.size ?? 0) > 0 ||
-          [...requests.values()].some(r => r.sessionId === sessionId),
+        pending,
         send: input => connection.send(input, true),
         emit,
       }, testOptions.limits?.stall ?? defaults.stall!, {
@@ -330,11 +337,24 @@ export function provider(
         void done.then(() => starting.delete(entry));
         return done;
       };
-      const shim = runAcpProvider({
+      // The ACP reader inherits the connector's session.open context. Use
+      // that transport identity, not just a host ID that can be reopened.
+      const transformer: typeof vendor = {
+        ...vendor,
+        toolCallTimeline(call, context) {
+          const result = vendor.toolCallTimeline(call, context);
+          const transport = scope.getStore()?.transport;
+          const native = transport?.watch.sdkNativeSessionId;
+          if (native && transport && transports.get(context.sessionId) === transport)
+            transport.watch.toolTimeline(native, call.id, !result ? "ordinary" : result.items.length ? "todo" : "hidden");
+          return result;
+        },
+      };
+      const shim = (testOptions.runAcpProvider ?? runAcpProvider)({
         id,
         label,
         acpOptions: options,
-        transformers: [vendor],
+        transformers: [transformer],
         connector: async () => {
           const context = scope.getStore() ?? { cwd: homedir(), env: {} };
           if (context.sessionId) failures.delete(context.sessionId);
@@ -381,8 +401,25 @@ export function provider(
               const cfg = getRecoveryConfig();
               return { enabled: cfg.enabled, stallMs: cfg.stallMs };
             },
+            turnId => {
+              const { sessionId } = context;
+              if (closed || !sessionId || transports.get(sessionId) !== transport || !transport.usable ||
+                  transport.watch.turn?.turnId !== turnId) return;
+              if (pending(sessionId)) {
+                transport.watch.deferBlockedNotice(turnId);
+                return;
+              }
+              emit({ type: "session.notice", sessionId, notice: {
+                id: "antigravity-blocked-turn",
+                severity: "warning",
+                title: "Antigravity has been silent for 5 minutes after replying. A run_command tool is still open. Check whether it is still running, or use Stop if needed.",
+              } });
+            },
           );
-          if (context.sessionId) transports.set(context.sessionId, transport);
+          if (context.sessionId) {
+            context.transport = transport;
+            transports.set(context.sessionId, transport);
+          }
           owned.add(transport);
           // The proxy lives exactly as long as the agy process that was told its address:
           // close, cancel-retire, crash and plugin shutdown all end here.
@@ -409,6 +446,22 @@ export function provider(
         await Promise.allSettled([...owned].map((t) => t.close()));
         throw e;
       }
+      const cancel = async (input: Cancel) => {
+        if (!core.capabilities.includes("request.cancel")) return;
+        const original = requests.get(input.requestId);
+        if (!original || original.cancelling ||
+            (original.type !== "catalog" && original.type !== "sessions")) return;
+        original.cancelling = true;
+        try {
+          await (core as ProviderConnection & { send(input: Cancel): Promise<void> }).send(input);
+        } catch (error) {
+          original.cancelling = false;
+          throw error;
+        }
+        // The SDK suppresses aborted probes' terminal events. A racing reply
+        // may already have released this ID and the host may have reused it.
+        if (requests.get(input.requestId) === original) requests.delete(input.requestId);
+      };
       const off = core.onEvent((e) => {
         const wireStopReason = "sessionId" in e
           ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
@@ -417,11 +470,19 @@ export function provider(
         if ((e.type === "request.completed" || e.type === "request.failed" ||
             e.type === "catalog" || e.type === "sessions" || e.type === "session.ready") &&
             typeof e.requestId === "string") {
-          // An open that settled before any agy process started leaves nothing to own its proxy.
           const settled = requests.get(e.requestId);
+          // ACP publishes probe results (including failures) from the async
+          // dispatch that admitted them. A late reply must not settle a new
+          // probe or Stop that has since taken the same host ID.
+          const origin = scope.getStore()?.request;
+          if ((origin?.type === "catalog" || origin?.type === "sessions") && origin !== settled) return;
+          if ((e.type === "catalog" || e.type === "sessions") && settled?.type !== e.type) return;
+          // An open that settled before any agy process started leaves nothing to own its proxy.
           if (settled?.proxy && !settled.proxyOwned) void releaseProxy(settled.proxy);
           requests.delete(e.requestId);
-          settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
+          if (settled?.type === "session.interrupt")
+            settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
+          if (settled?.cancelling) return;
         }
         if (e.type === "session.prompt_result")
           forgetReplacement(e.sessionId, e.clientMessageId);
@@ -469,9 +530,9 @@ export function provider(
               t.stopReason === "end_turn" &&
               t.errorCode === undefined &&
               (t.bareCompact === true || (t.bareCompact === undefined && t.compacted));
-            const empty = !t.text && !t.results && !silentCompact;
+            const empty = !t.text && !t.results && !t.todo && !silentCompact;
             if (e.state === "completed" && !metadata.canceled && !t.replaced &&
-                (empty || ((t.completed + t.failed) > 0 && !t.trailingText)))
+                (empty || watch.hasUnansweredTools()))
               emit({
                 type: "session.notice",
                 sessionId: e.sessionId,
@@ -486,12 +547,15 @@ export function provider(
             watch.endTurn(e.turnId, e.state);
           }
         }
-        if (
-          e.type === "timeline.item" &&
-          e.item.type === "tool_call" &&
-          ["completed", "failed", "canceled"].includes(e.item.status)
-        ) {
-          transports.get(e.sessionId)?.watch.finishTool(e.item.callId);
+        if (e.type === "timeline.item" && e.item.type === "tool_call") {
+          const transport = transports.get(e.sessionId);
+          const origin = scope.getStore()?.transport;
+          const watch = !origin || origin === transport ? transport?.watch : undefined;
+          const native = watch?.sdkNativeSessionId;
+          if (native && watch) {
+            if (e.item.status !== "canceled") watch.toolPublished(native, e.item.callId);
+            if (["completed", "failed", "canceled"].includes(e.item.status)) watch.finishTool(native, e.item.callId);
+          }
         }
         if (!recovery.event(e, wireStopReason)) emit(e);
       });
@@ -504,8 +568,9 @@ export function provider(
             listeners.delete(l);
           };
         },
-        send(input: ProviderInput, automatic = false): Promise<void> {
+        send(input: ProviderInput | Cancel, automatic = false): Promise<void> {
           if (closed) return Promise.reject(new Error("Provider is closed."));
+          if (input.type === "request.cancel") return cancel(input);
           const requestId = "requestId" in input && typeof input.requestId === "string"
             ? input.requestId : undefined;
           const target = mcpProxyTarget(input);
@@ -523,7 +588,7 @@ export function provider(
             // Only the dispatch waits. The request ID is taken now, as for any request.
             if (requestId !== undefined && requests.has(requestId))
               return Promise.reject(new Error("Request ID is already in use."));
-            const held: RequestState = { sessionId: gatedSession };
+            const held: RequestState = { type: input.type, sessionId: gatedSession };
             if (requestId !== undefined) requests.set(requestId, held);
             return gate.then(() => {
               if (requestId !== undefined && requests.get(requestId) === held) requests.delete(requestId);
@@ -532,8 +597,11 @@ export function provider(
           }
           if (requestId !== undefined && requests.has(requestId))
             return Promise.reject(new Error("Request ID is already in use."));
+          if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
+            return Promise.reject(new Error(invalidCatalogCwd));
           if (!automatic) recovery.userInput(input);
           const reservation: RequestState = {
+            type: input.type,
             sessionId: "sessionId" in input ? input.sessionId : undefined,
             ...(input.type === "session.open" ? { open: target ? "proxied" as const : "plain" as const } : {}),
           };
@@ -574,7 +642,7 @@ export function provider(
                 }
               : {
                   // sessions.cwd is an ACP query filter, not a launch directory.
-                  cwd: input.type === "catalog" && input.cwd ? input.cwd : homedir(),
+                  cwd: input.type === "catalog" && input.cwd !== undefined ? input.cwd : homedir(),
                   env: {},
                 };
           if (requestId !== undefined) requests.set(requestId, reservation);

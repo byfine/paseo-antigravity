@@ -8,6 +8,12 @@ Without a `ProviderRegistration.getCatalogCacheKey`, Paseo uses a separate catal
 
 The plugin now supplies a shared identity for ordinary official `agy acp` launches. Paseo owns the cache, single-flight discovery and refresh; the plugin adds no cache, timers, extra probes or cleanup jobs. Existing status checks, transport behavior and session working directories are unchanged.
 
+## Workspace validation
+
+Before looking up a key, including a warm hit or forced refresh, the callback checks every explicit workspace target. Its cwd must be an absolute path to an existing directory. `stat` follows directory symlinks. Empty or relative paths, deleted directories, regular files, dangling links and stat failures raise the same path-free error, even for wrappers. Returning `undefined` here would incorrectly let the host start per-target discovery.
+
+Validation does not put cwd into the digest or evict a shared catalog. Recreating the directory allows cache reuse. Global targets and older hosts that omit scope keep the original behavior. Only an omitted catalog cwd selects the home launch directory; a sessions cwd remains a query filter, and session opens keep their original cwd.
+
 ## Identity and conservative fallback
 
 `server/catalog-cache-key.ts` returns a versioned SHA-256 digest of:
@@ -47,7 +53,7 @@ Historical conversations, logs and brain directories are not removed. Do not inf
 - `tests/catalog-cache-key.test.ts`: registration, equal targets, forced-refresh key stability, environment insertion order, distinct launch inputs, opaque digest, argument fallbacks and relative path environments.
 - `tests/catalog-discovery.test.ts`: a small documented host-policy fixture drives the actual plugin and public ACP SDK against a disposable local mock executable. It verifies concurrent equivalent targets produce one `session/new`, each subsequent refresh adds only one, per-model thinking options remain intact, and fallback launches preserve both process cwd and wire cwd. It sends no model prompts.
 - `tests/contribute.test.ts`: verifies the outer registration exposes the callback.
-- Run `pnpm typecheck`, `pnpm test` and `pnpm test:current` for the baseline 0.17.3 and pinned 0.18.2 SDKs. The host-policy fixture is not a test of the full live Paseo daemon; no real model or account is used.
+- Run `pnpm typecheck`, `pnpm test` and `pnpm test:current` for the baseline 0.17.3 and pinned 0.22.0 SDKs. The host-policy fixture is not a test of the full live Paseo daemon; no real model or account is used.
 
 ## Sources
 

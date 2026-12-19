@@ -32,6 +32,8 @@ export class BackgroundTasks {
   private released = new Set<string>();
   get size() { return this.pending.size; }
   has(id: string) { return this.pending.has(id); }
+  // A permission frame may be the only evidence that a command is a daemon.
+  isPersistent(id: string) { return this.pending.get(id)?.scope === "transport"; }
   counts(): { total: number; turn: number; transport: number } {
     let turn = 0, transport = 0;
     for (const guard of this.pending.values()) {

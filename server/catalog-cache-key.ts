@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { ProviderLaunch, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { modeMetadataFingerprint } from "./vendor";
@@ -22,6 +23,8 @@ const pathVariables = new Set([
   "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
 ]);
 const pathListVariables = new Set(["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"]);
+
+export const invalidCatalogCwd = "Catalog workspace directory is unavailable.";
 
 function isOfficialCommand(command: string, isWindows: boolean): boolean {
   const pathOps = isWindows ? path.win32 : path.posix;
@@ -70,7 +73,17 @@ export function computeCatalogCacheKey(
 export function createCatalogCacheKey(
   providerId = "better-paseo-antigravity",
 ): NonNullable<ProviderRegistration["getCatalogCacheKey"]> {
-  return async ({ launch }) => computeCatalogCacheKey(launch, process.platform, providerId);
+  return async (target) => {
+    // Check even warm hits, forced refreshes and unshared wrapper launches.
+    // stat follows valid directory symlinks. Never expose its path-bearing errors.
+    if (target.scope === "workspace") {
+      const { cwd } = target;
+      if (typeof cwd !== "string" || !path.isAbsolute(cwd) ||
+          !(await stat(cwd).catch(() => undefined))?.isDirectory())
+        throw new Error(invalidCatalogCwd);
+    }
+    return computeCatalogCacheKey(target.launch, process.platform, providerId);
+  };
 }
 
 // Keep the default provider namespace and callback; metadata changes invalidate its cache.

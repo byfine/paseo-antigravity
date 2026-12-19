@@ -83,7 +83,7 @@ for (const extra of [
   const {w, tool, frame, prompt} = harness();
   tool({status: "in_progress", ...extra}, 10);
   tool({status: "completed"}, 11);
-  w.finishTool("tool", 12);
+  w.finishTool("s", "tool", 12);
   assert.deepEqual(w.check(10000), {});
   frame("in", {id: 1, result: {stopReason: "end_turn"}}, 10001);
   w.endTurn("turn");
@@ -319,7 +319,7 @@ for (const reason of ["recovery", "bare-wire", "no-wire", "wrong-session", "reje
     if (reason === "failed-before-write") written();
     if (reason === "cancel-prompt") frame("in", {id: 1, result: {stopReason: "cancelled"}}, 6);
     if (reason === "prompt") frame("in", {id: 3, result: {stopReason: "cancelled"}}, 6);
-    if (reason === "foreground" || reason === "cancel-tool") w.finishTool("foreground", 6);
+    if (reason === "foreground" || reason === "cancel-tool") w.finishTool("s", "foreground", 6);
     if (reason === "approval" || reason === "cancel-approval") frame("out", {id: "approval", result: {}}, 6);
     assert.equal(w.canContinue(), false);
     w.startTurn("next", 10); prompt(10, 2);

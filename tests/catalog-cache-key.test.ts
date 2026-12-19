@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { delimiter } from "node:path";
+import { delimiter, join } from "node:path";
+import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { modeMetadataFingerprint } from "../server/vendor.ts";
 import type { ProviderCatalogOptions, ProviderLaunch } from "@getpaseo/plugin/server/provider";
@@ -18,16 +20,49 @@ const launch: ProviderLaunch = {
 const key = (overrides: Partial<ProviderLaunch> = {}) =>
   getCatalogCacheKey({ scope: "global", launch: { ...launch, ...overrides } });
 
-test("provider exposes the shared catalog identity on its outer registration", async () => {
+function workspaces(t: test.TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "catalog-private-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return ["a", "b", "中文"].map(name => {
+    const cwd = join(root, name);
+    mkdirSync(cwd);
+    return cwd;
+  });
+}
+
+test("workspace checks precede hashing and fallback, follow directory links and redact failures", async t => {
+  const [dir, parent] = workspaces(t);
+  const file = join(parent, "private-file"), link = join(parent, "private-link");
+  writeFileSync(file, "");
+  symlinkSync(dir, link, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(await getCatalogCacheKey({ scope: "workspace", cwd: link, launch }), await key());
+  rmSync(dir, { recursive: true });
+  const wrapper = { ...launch, command: "/opt/private-wrapper" };
+  for (const cwd of ["", ".", "private-relative", dir, link, file, file + "\0"]) {
+    for (const chosen of [launch, wrapper, undefined]) {
+      await assert.rejects(getCatalogCacheKey({ scope: "workspace", cwd, launch: chosen }), (error: Error) => {
+        assert.equal(error.message, "Catalog workspace directory is unavailable.");
+        assert.equal(error.cause, undefined);
+        return true;
+      });
+    }
+  }
+  // Older hosts without a scope never opted into workspace validation.
+  assert.equal(await getCatalogCacheKey({ cwd: dir, launch } as ProviderCatalogOptions), await key());
+  assert.equal(await getCatalogCacheKey({ scope: "workspace", cwd: parent, launch: wrapper }), undefined);
+});
+
+test("provider exposes the shared catalog identity on its outer registration", async t => {
+  const [a, b, chinese] = workspaces(t);
   assert.equal(provider().getCatalogCacheKey, getCatalogCacheKey);
   const expected = await key();
   assert.match(expected!, /^v1:[a-f0-9]{64}$/);
   const targets: ProviderCatalogOptions[] = [
     { scope: "global" },
     { scope: "global", force: true },
-    { scope: "workspace", cwd: "/workspace/a" },
-    { scope: "workspace", cwd: "/workspace/b", force: false },
-    { scope: "workspace", cwd: "/workspace/中文", force: true },
+    { scope: "workspace", cwd: a },
+    { scope: "workspace", cwd: b, force: false },
+    { scope: "workspace", cwd: chinese, force: true },
   ];
   for (const target of targets)
     assert.equal(await provider().getCatalogCacheKey!({ ...target, launch }), expected);

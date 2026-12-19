@@ -20,7 +20,7 @@ async function setup(
   const dir = await mkdtemp(join(tmpdir(), "agy-stall-")), traceFile = join(dir, "trace"), pidFile = join(dir, "pid");
   const log = t.mock.method(console, "log", () => {});
   const c = await provider({checkVersion: async () => "1.5.18",
-    limits: {startup: 3000, cancel, stall: 150, quietDiag: 100},
+    limits: {startup: 3000, cancel, stall: 150, quietDiag: 100, blockedNotice: 200},
     recovery: {enabled, backoffBaseMs},
     closeTimeoutMs: 100,
   }).connect({versions: [1], capabilities: ["prompt.message", "permission", "session.persistence", "session.configure"],
@@ -50,10 +50,72 @@ async function setup(
     config: {cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true}});
   await wait(e => e.type === "session.ready");
   const pid = Number(await readFile(pidFile, "utf8"));
-  return {c, events, wait, prompt, trace, log, pid};
+  return {c, events, wait, prompt, trace, log, pid, dir};
 }
 const terminal = (e: ProviderEvent) => e.type === "session.turn" && e.state !== "started";
 const recoveryNotice = (e: ProviderEvent) => e.type === "session.notice" && e.notice.id.startsWith("antigravity-recovery-");
+
+const blockedNotice = (e: ProviderEvent) => e.type === "session.notice" && e.notice.id === "antigravity-blocked-turn";
+const reply = (e: ProviderEvent) => e.type === "timeline.item" && e.item.type === "assistant_message";
+
+for (const enabled of [false, true])
+test(`blocked command warns once without intervention (recovery=${enabled})`, {timeout: 10000}, async t => {
+  const h = await setup(t, "blocked-command", 500, undefined, 0, enabled);
+  await h.prompt();
+  await h.wait(reply);
+  const notice = await h.wait(blockedNotice);
+  assert.ok(notice.type === "session.notice");
+  assert.equal(notice.sessionId, "s");
+  assert.match(notice.notice.title, /5 minutes.*run_command.*Stop/);
+  assert.doesNotMatch(JSON.stringify(notice), /PRIVATE_|dismissed/);
+  await sleep(500);
+  assert.deepEqual(h.events.filter(e => e.type === "session.notice"), [notice]);
+  assert.ok(!h.events.some(terminal));
+  assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt"]);
+  await h.c.send({ type: "session.interrupt", sessionId: "s", requestId: "manual" });
+  await h.wait(terminal);
+  assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt", "session/cancel"]);
+});
+
+for (const action of ["stop", "replace", "reopen", "exit", "close", "configure"])
+test(`blocked notice respects pending work and session lifetime: ${action}`, {timeout: 10000}, async t => {
+  const h = await setup(t, action === "exit" ? "blocked-exit" : "blocked-command");
+  await h.prompt();
+  await h.wait(reply);
+  if (action === "stop") {
+    await h.c.send({ type: "session.interrupt", sessionId: "s", requestId: "stop" });
+    await h.wait(terminal);
+  } else if (action === "close") await h.c.close();
+  else if (action === "exit") await h.wait(terminal);
+  else if (action === "reopen") {
+    await h.c.send({ type: "session.close", requestId: "close", sessionId: "s" });
+    await h.wait(e => e.type === "session.closed");
+    const from = h.events.length;
+    await h.c.send({ type: "session.open", requestId: "again", sessionId: "s", history: "skip",
+      config: { cwd: h.dir, env: {}, mcpServers: {}, settings: {}, persist: true } });
+    await h.wait(e => e.type === "session.ready", from);
+    await sleep(400);
+    assert.ok(!h.events.some(blockedNotice));
+    await h.prompt();
+    await h.wait(blockedNotice, from);
+    assert.equal(h.events.filter(blockedNotice).length, 1);
+    return;
+  } else {
+    // Keep a host mutation in flight across the threshold, optionally
+    // queueing a replacement before its wire cancel can even be dispatched.
+    await h.c.send({ type: "session.configure", sessionId: "s", requestId: "mode", changes: {mode: "other"} });
+    if (action === "replace") await h.prompt("replacement", "user-next");
+    const done = await h.wait(e => e.type === "request.completed" && e.requestId === "mode");
+    assert.ok(!h.events.slice(0, h.events.indexOf(done)).some(blockedNotice));
+    if (action === "configure") {
+      await h.wait(blockedNotice);
+      return;
+    }
+    await h.wait(e => e.type === "session.turn" && e.state === "completed");
+  }
+  await sleep(400);
+  assert.ok(!h.events.some(blockedNotice));
+});
 
 for (const scenario of ["recover", "tool-recover", "read-docs-recover"]) test(`real SDK cancels ${scenario} and continues once with distinct timeline/turn`, {timeout: 10000}, async t => {
   const h = await setup(t, scenario);

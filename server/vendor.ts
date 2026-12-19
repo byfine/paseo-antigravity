@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AcpTransformer, AcpOptions, AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
 import type { ProviderMode, ProviderError, ProviderPersistence } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { mapToolCall } from "./tool-calls";
+import { mapToolCall, mapToolCallTimeline } from "./tool-calls";
 
 // Retain the official Paseo adapter's vendor mappings instead of reducing its capabilities.
 const commands = new Set([
@@ -30,10 +30,12 @@ type NativeModeMetadata = {
   isUnattended?: boolean;
 };
 type CompatibleTransformer = AcpTransformer & {
+  toolCallTimeline(call: AcpToolCallSnapshot, context: { sessionId: string }): ReturnType<typeof mapToolCallTimeline>;
   turnEnd(context: { stopReason: string; lastAssistantMessage?: string }):
     { state: "failed"; error: ProviderError } | null;
 };
 type CompatibleOptions = AcpOptions & {
+  loadReplayEndsAtResponse: () => boolean;
   includeToolCall: (toolCall: AcpToolCallSnapshot) => boolean;
   autoAcceptMode: NonNullable<AcpOptions["autoAcceptMode"]> & {
     mode: ProviderMode & { permissionTier: "dangerous" };
@@ -103,6 +105,7 @@ export const vendor: CompatibleTransformer = {
     };
   },
   toolCall: mapToolCall,
+  toolCallTimeline: mapToolCallTimeline,
   sessionOpen({ persistence, systemPrompt, agentMetadata }) {
     return {
       metadata:
@@ -118,8 +121,10 @@ export const options: CompatibleOptions = {
   perModelThinkingOptions: true,
   waitForInitialCommands: true,
   initialCommandsTimeoutMs: 1000,
-  // agy >=1.5.15 completes history before the load reply. Keep autonomous
-  // output visible between restoration and the next user prompt.
+  // agy >=1.5.15 finishes history before the load reply. New SDKs also
+  // hold live updates until session.opened (initial configuration can be
+  // slow). Older SDKs rely on LoadBoundary and the zero quiet period.
+  loadReplayEndsAtResponse: () => true,
   loadReplayQuietPeriodMs: 0,
   deferTurnOnRunningTools: {
     keepsTurnOpen(tool) {
