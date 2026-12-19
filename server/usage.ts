@@ -42,7 +42,7 @@ const response = z.object({
               z.object({
                 id: z.string().min(1),
                 name: z.string(),
-                window: z.string(),
+                window: z.string().optional(),
                 remaining_fraction: z.number().min(0).max(1).nullish(),
                 reset_time: z.string().nullish(),
                 disabled: z.boolean().optional(),
@@ -153,8 +153,8 @@ function accountKey(env: ProviderLaunch["env"]): string {
   );
 }
 
-function formatWindowLabel(name: string, window: string): string {
-  if (window.trim().toLowerCase() === "5h") return "5h";
+function formatWindowLabel(name: string, window?: string): string {
+  if (window?.trim().toLowerCase() === "5h") return "5h";
   return name.trim().replace(/(?:\s+Limit)?\s+Remaining$/i, "");
 }
 
@@ -166,8 +166,8 @@ function shortWindow(window: string): string {
   return trimmed;
 }
 
-function windowDurationSeconds(window: string): number | undefined {
-  switch (window.trim().toLowerCase()) {
+function windowDurationSeconds(window?: string): number | undefined {
+  switch (window?.trim().toLowerCase()) {
     case "5h":
       return 5 * 3600;
     case "weekly":
@@ -184,7 +184,8 @@ function formatGroupLabel(name: string): string {
     .trim();
 }
 
-function formatShortLabel(groupLabel: string, window: string): string {
+function formatShortLabel(groupLabel: string, window?: string): string | undefined {
+  if (!window) return undefined;
   const period = shortWindow(window);
   return groupLabel ? `${groupLabel} ${period}` : period;
 }
@@ -479,7 +480,7 @@ export class Usage {
 
   registration(
     { id, label } = { id: DEFAULT_PROVIDER_ID, label: "Better Paseo Antigravity" },
-  ): UsageSourceRegistration {
+  ): UsageSourceRegistration & { locatorEnvKeys: readonly string[] } {
     return {
       id,
       label,
@@ -487,6 +488,7 @@ export class Usage {
       input,
       provider: id,
       providers: [id],
+      locatorEnvKeys: ["ANTIGRAVITY_HOME"],
       discover: async (scope) => {
         // Only the owning source receives a session launch. Never probe every
         // configured wrapper during host-wide discovery.
@@ -594,28 +596,29 @@ export class Usage {
           return group.buckets.flatMap((bucket) => {
             if (!bucket.disabled && bucket.remaining_fraction == null) return [];
             const used = bucket.disabled ? null : (1 - bucket.remaining_fraction!) * 100;
-            return [
-              windowFromUsedPct({
-                id: bucket.id,
-                label: [
-                  groupLabel,
-                  formatWindowLabel(bucket.name, bucket.window),
-                  bucket.disabled ? "Disabled" : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · "),
-                shortLabel: formatShortLabel(
-                  includeGroup ? groupLabel : "",
-                  bucket.window,
-                ),
-                summary:
-                  !bucket.disabled && bucket.window.trim().toLowerCase() === "weekly",
-                utilizationPct: used,
-                durationSeconds: windowDurationSeconds(bucket.window),
-                resetsAt: bucket.disabled ? null : resetTime(bucket.reset_time),
-                tone: used === null ? "default" : toneFromUsedPct(used),
-              }),
-            ];
+            const report = windowFromUsedPct({
+              id: bucket.id,
+              label: [
+                groupLabel,
+                formatWindowLabel(bucket.name, bucket.window),
+                bucket.disabled ? "Disabled" : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              shortLabel: formatShortLabel(
+                includeGroup ? groupLabel : "",
+                bucket.window,
+              ),
+              summary:
+                !bucket.disabled && bucket.window?.trim().toLowerCase() === "weekly",
+              utilizationPct: used,
+              durationSeconds: windowDurationSeconds(bucket.window),
+              resetsAt: bucket.disabled ? null : resetTime(bucket.reset_time),
+              tone: used === null ? "default" : toneFromUsedPct(used),
+            });
+            // Both SDK helpers omit false flags. Model-only quotas have no summary period.
+            if (bucket.window === undefined) report.summary = false;
+            return [report];
           });
         });
         if (windows.length === 0)

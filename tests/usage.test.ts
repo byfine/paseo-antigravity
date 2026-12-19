@@ -145,6 +145,7 @@ test("usage source discovers account and parses official multi-group usage forma
   assert.equal(s.id, p.id);
   assert.equal(s.provider, p.id);
   assert.deepEqual(s.providers, [p.id]);
+  assert.deepEqual(s.locatorEnvKeys, ["ANTIGRAVITY_HOME"]);
   assert.equal(s.label, p.label);
   assert.equal("refresh" in s, false);
 
@@ -628,6 +629,57 @@ for (const value of [
     assert.equal(r.windows[0]?.durationSeconds, 18000);
   });
 }
+
+test("model-only buckets coexist with weekly and disabled periods without inventing labels", async () => {
+  const groups = [
+    { name: "Gemini models", buckets: [
+      { id: "model", name: "Gemini Pro", remaining_fraction: 0.25 },
+      { id: "disabled", name: "Gemini Flash", disabled: true, reset_time: "2026-12-03T08:17:40Z" },
+      { id: "skip", name: "No quota" },
+    ] },
+    { name: "Other models", buckets: [
+      { id: "week", name: "Weekly Limit Remaining", window: " WeEkLy ", remaining_fraction: 1 },
+      { id: "off", name: "Weekly", window: "WEEKLY", disabled: true },
+    ] },
+  ];
+  const r = await fetchCode(output({ status: "SUCCESS", command: { name: "usage", data: { groups } } }, 0));
+  assert.equal(r.status, "available");
+  if (r.status !== "available") return;
+  assert.deepEqual(r.windows.map(w => [w.id, w.label, w.usedPct, w.shortLabel, w.durationSeconds, w.summary]), [
+    ["model", "Gemini · Gemini Pro", 75, undefined, undefined, false],
+    ["disabled", "Gemini · Gemini Flash · Disabled", null, undefined, undefined, false],
+    ["week", "Other · Weekly", 0, "Other wk", 604800, true],
+    ["off", "Other · Weekly · Disabled", null, "Other wk", 604800, undefined],
+  ]);
+  assert.equal(r.windows[1].resetsAt, null);
+});
+
+test("usage slots receive only their own locator; session overrides do not mutate the launch", async t => {
+  const slots = ["work", "personal"].map(id => {
+    const usage = new Usage();
+    t.after(() => usage.dispose());
+    return usage.registration({ id, label: id });
+  });
+  const launch = launchCode(`
+    const data = ${JSON.stringify(quota())};
+    data.command.data.groups[0].buckets[0].remaining_fraction =
+      process.env.ANTIGRAVITY_HOME === "personal-home" ? 0.25 : 0.75;
+    console.log(JSON.stringify(data));
+  `, { ANTIGRAVITY_HOME: "work-home" });
+  const accounts = await Promise.all(slots.map(async (source, i) => {
+    assert.deepEqual(source.locatorEnvKeys, ["ANTIGRAVITY_HOME"]);
+    assert.equal("refresh" in source, false);
+    const env: Record<string, string> = i ? { ANTIGRAVITY_HOME: "personal-home" } : {};
+    const scope = { kind: "session" as const, provider: source.id, launch, env };
+    assert.deepEqual(await slots[1 - i].discover(scope), []);
+    const [account] = await source.discover(scope);
+    return account;
+  }));
+  assert.notEqual(accounts[0].key, accounts[1].key);
+  assert.equal(launch.env.ANTIGRAVITY_HOME, "work-home");
+  const reports = await Promise.all(slots.map((s, i) => s.fetch(accounts[i].input)));
+  assert.deepEqual(reports.map(r => r.status === "available" && r.windows[0].usedPct), [25, 75]);
+});
 
 test("session usage merges environment for both query and account identity", async () => {
   const s = new Usage().registration();
