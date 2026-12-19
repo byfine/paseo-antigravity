@@ -6,6 +6,7 @@ import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { Watch, defaults, type Limits, type StallWatchConfig } from "./watch";
 import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
+import { SubagentDefinitions } from "./subagent-definitions";
 import { LoadBoundary } from "./load-boundary";
 import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-job";
 import { MetaToolCalls } from "./meta-tool-calls";
@@ -107,6 +108,7 @@ export function createTransport(
   }
   const watch = new Watch(limits, stallConfig);
   const toolResults = new ToolResultMapper();
+  const definitions = new SubagentDefinitions();
   const metaToolCalls = new MetaToolCalls(context.mcpServerNames);
   // With a server such as `paseo_tool` the wire name does not say whose call it is, and
   // where Paseo has its own tool of that name a recorded call may well be that tool's.
@@ -170,6 +172,7 @@ export function createTransport(
       }
       releaseBoundary?.();
       toolResults.clear();
+      definitions.clear();
       metaToolCalls.clear();
       clearInterval(timer);
       clearTimeout(exitTimer);
@@ -204,7 +207,7 @@ export function createTransport(
     const nativeSessionId = (wire as { params?: { sessionId?: unknown } }).params?.sessionId;
     const coerce = !metaToolsAmbiguous && context.metaTools === "proxy" && context.coerceToolArgs &&
       typeof nativeSessionId === "string" && !watch.replaying(nativeSessionId) ? context.coerceToolArgs : undefined;
-    const frame = metaToolCalls.map(wire, restoreMetaTool, coerce);
+    const frame = definitions.map(metaToolCalls.map(wire, restoreMetaTool, coerce));
     watch.observe("in", frame, Date.now());
     controller.enqueue(toolResults.map(frame));
   };

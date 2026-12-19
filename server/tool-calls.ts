@@ -4,6 +4,7 @@ import type {
 } from "@getpaseo/plugin/server/acp";
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import { definitionIdentity, publicDefinition } from "./subagent-definitions";
 
 // Optional on newer hosts; keep the minimum public SDK importable.
 type McpCall = AcpToolCallSnapshot & { mcp?: { server: string; tool: string } };
@@ -98,6 +99,15 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
   if (mcp || call.name?.startsWith("mcp_")) {
     return mapMcpCall(call, mcp);
   }
+  const identity = definitionIdentity(call.name, call.title, call.input);
+  if (identity === "definition") {
+    // Defense in depth for snapshots provided without our transport. Do not
+    // spread an untrusted snapshot: errors and content can echo the prompt.
+    const input = publicDefinition(call.input);
+    return { id: call.id, status: call.status, name: "define_subagent", title: "define_subagent",
+      input, output: null, locations: [],
+      detail: botCard(field(input.Name) ?? "Define subagent", field(input.Description)) };
+  }
   if (call.name === "edit_file") {
     const input = fileEdit.safeParse(call.input).data;
     if (input) {
@@ -114,8 +124,6 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
   const detail = mapNativeDetail(call);
   if (detail?.type === "plain_text") {
     // Both SDKs copy snapshot.output into failed rows, bypassing detail.
-    // Never fall back to a raw definition or its possibly echoed output.
-    if (call.name === "define_subagent") return { ...call, input: null, output: null, detail };
     if (call.status === "failed") return { ...call, output: agentOutput(call.output) ?? null, detail };
   }
   return detail ? { ...call, detail } : call;
@@ -170,8 +178,6 @@ function mapNativeDetail(
         ids.length && `Conversation IDs: ${ids.join(", ")}${more ? ", …" : ""}`].filter(Boolean).join("\n");
       return botCard((action ?? "Manage subagents") + count, header, agentOutput(call.output));
     }
-    case "define_subagent":
-      return botCard(field(args.Name) ?? "Define subagent", field(args.Description));
     case "run_command": {
       const input = shellInput.safeParse(call.input).data;
       if (!input) break;
