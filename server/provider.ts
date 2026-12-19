@@ -197,7 +197,7 @@ export function provider(
       if (!request.launch) throw new Error("Missing official CLI launch configuration.");
       const launch = request.launch;
       await (testOptions.checkVersion ?? checkCliVersion)(launch);
-      const scope = new AsyncLocalStorage<Context & { request?: RequestState }>();
+      const scope = new AsyncLocalStorage<Context & { request?: RequestState; transport?: OwnedTransport }>();
       const owned = new Set<OwnedTransport>();
       const proxies = new Set<McpProxy>();
       const releaseProxy = (proxy: McpProxy) => {
@@ -337,11 +337,23 @@ export function provider(
         void done.then(() => starting.delete(entry));
         return done;
       };
+      // The ACP reader inherits the connector's session.open context. Use
+      // that transport identity, not just a host ID that can be reopened.
+      const transformer: typeof vendor = {
+        ...vendor,
+        toolCallTimeline(call, context) {
+          const result = vendor.toolCallTimeline(call, context);
+          const transport = scope.getStore()?.transport;
+          if (transport && transports.get(context.sessionId) === transport)
+            transport.watch.toolTimeline(call.id, !result ? "ordinary" : result.items.length ? "todo" : "hidden");
+          return result;
+        },
+      };
       const shim = (testOptions.runAcpProvider ?? runAcpProvider)({
         id,
         label,
         acpOptions: options,
-        transformers: [vendor],
+        transformers: [transformer],
         connector: async () => {
           const context = scope.getStore() ?? { cwd: homedir(), env: {} };
           if (context.sessionId) failures.delete(context.sessionId);
@@ -403,7 +415,10 @@ export function provider(
               } });
             },
           );
-          if (context.sessionId) transports.set(context.sessionId, transport);
+          if (context.sessionId) {
+            context.transport = transport;
+            transports.set(context.sessionId, transport);
+          }
           owned.add(transport);
           // The proxy lives exactly as long as the agy process that was told its address:
           // close, cancel-retire, crash and plugin shutdown all end here.
@@ -514,9 +529,9 @@ export function provider(
               t.stopReason === "end_turn" &&
               t.errorCode === undefined &&
               (t.bareCompact === true || (t.bareCompact === undefined && t.compacted));
-            const empty = !t.text && !t.results && !silentCompact;
+            const empty = !t.text && !t.results && !t.todo && !silentCompact;
             if (e.state === "completed" && !metadata.canceled && !t.replaced &&
-                (empty || ((t.completed + t.failed) > 0 && !t.trailingText)))
+                (empty || watch.hasUnansweredTools()))
               emit({
                 type: "session.notice",
                 sessionId: e.sessionId,
@@ -531,12 +546,15 @@ export function provider(
             watch.endTurn(e.turnId, e.state);
           }
         }
-        if (
-          e.type === "timeline.item" &&
-          e.item.type === "tool_call" &&
-          ["completed", "failed", "canceled"].includes(e.item.status)
-        ) {
-          transports.get(e.sessionId)?.watch.finishTool(e.item.callId);
+        if (e.type === "timeline.item") {
+          const transport = transports.get(e.sessionId);
+          const origin = scope.getStore()?.transport;
+          const watch = !origin || origin === transport ? transport?.watch : undefined;
+          if (e.item.type === "todo" && watch?.turn) watch.turn.todo = true;
+          if (e.item.type === "tool_call") {
+            if (e.item.status !== "canceled") watch?.toolPublished(e.item.callId);
+            if (["completed", "failed", "canceled"].includes(e.item.status)) watch?.finishTool(e.item.callId);
+          }
         }
         if (!recovery.event(e, wireStopReason)) emit(e);
       });

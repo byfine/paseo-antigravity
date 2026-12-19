@@ -37,6 +37,8 @@ interface Turn {
   wireCanceled: boolean;
   replaced: boolean;
   text: boolean;
+  textSequence: number;
+  todo: boolean;
   trailingText: boolean;
   resumed: boolean;
   bareCompact?: boolean;
@@ -74,6 +76,9 @@ interface Tool {
 interface Session {
   prompts: Set<Id>;
   tools: Map<string, Tool>;
+  // The wire can deliver a whole batch, including terminal frames, before
+  // the SDK presents the first update. Keep only ownership and ordering.
+  turnRows: Map<string, { hidden: boolean; foregroundAt?: number }>;
   approvals: Set<Id>;
   cancelPrompts: Map<Id, number>;
   cancelTools: Map<string, number>;
@@ -114,7 +119,7 @@ export class Watch {
   private recoveryDisabled = false;
   private quietSince?: number;
   private stallReported = false;
-  private blocked?: { texts: number; compacting: boolean; reported: boolean };
+  private blocked?: { compacting: boolean; reported: boolean };
   readonly activity: Activity;
   constructor(
     readonly limits: Limits = defaults,
@@ -267,6 +272,13 @@ export class Watch {
     if (this.turn?.turnId !== turnId) return;
     const normalized = typeof outcome === "boolean" ? (outcome ? "completed" : "failed") : outcome;
     const t = this.turn, s = t.nativeSessionId ? this.sessions.get(t.nativeSessionId) : undefined;
+    // A fully suppressed row gets no synthetic terminal from the SDK. Do
+    // this before testing clean cancellation, never retire other open work.
+    if (s) {
+      for (const [id, row] of s.turnRows)
+        if (row.hidden && s.tools.get(id)?.turn === t) this.retireTool(s, id);
+    }
+    for (const session of this.sessions.values()) session.turnRows.clear();
     if (normalized === "completed" && t.nativeSessionId && t.stopReason === "end_turn" &&
         t.errorCode === undefined && !t.canceled && !t.stopTokens.size && !t.replaced)
       s?.background.endTurn(turnId);
@@ -286,15 +298,19 @@ export class Watch {
   startTurn(turnId: string, now = Date.now()) {
     // Release only scopes marked by normal completion or clean USER cancellation.
     // Automatic cancellation alone cannot discharge its canceled scope.
-    for (const s of this.sessions.values()) s.background.startTurn(turnId);
-    this.blocked = { texts: 0, compacting: false, reported: false };
+    for (const s of this.sessions.values()) {
+      s.background.startTurn(turnId);
+      s.turnRows.clear();
+    }
+    this.blocked = { compacting: false, reported: false };
     this.activity.start(turnId, now);
     this.recoveryDisabled = false;
     this.quietSince = undefined;
     this.stallReported = false;
     this.turn = { turnId, startedAt: now, canceled: false, stopTokens: new Set(),
       userStopTokens: new Set(), userStopped: false, wireCanceled: false, replaced: false,
-      text: false, trailingText: false, resumed: false, compacted: false, results: 0, completed: 0, failed: 0 };
+      text: false, textSequence: 0, todo: false, trailingText: false, resumed: false, compacted: false,
+      results: 0, completed: 0, failed: 0 };
   }
   private session(id: string): Session {
     let s = this.sessions.get(id);
@@ -302,6 +318,7 @@ export class Watch {
       s = {
         prompts: new Set(),
         tools: new Map(),
+        turnRows: new Map(),
         approvals: new Set(),
         cancelPrompts: new Map(),
         cancelTools: new Map(),
@@ -327,10 +344,35 @@ export class Watch {
     // payloads) so late echoes never re-enter live turn or progress tracking.
     s.retiredTools.add(id);
   }
+  /** Called only by the SDK timeline hook, after sparse snapshots are merged.
+   * A later fallback (failed/malformed or renamed) restores the normal row. */
+  toolTimeline(id: string, result: "hidden" | "todo" | "ordinary") {
+    const t = this.turn;
+    if (!t?.nativeSessionId) return;
+    const row = this.sessions.get(t.nativeSessionId)?.turnRows.get(id);
+    if (!row) return;
+    row.hidden = result !== "ordinary";
+    if (result === "todo") t.resumed = true;
+  }
+  /** Only published tools owned by this wire turn are evidence for Recovery. */
+  toolPublished(id: string) {
+    const t = this.turn;
+    if (t?.nativeSessionId && this.sessions.get(t.nativeSessionId)?.turnRows.has(id)) t.resumed = true;
+  }
+  // Compare wire order with final presentation. A todo cannot conceal an
+  // unanswered tool or undo a reply to an earlier one.
+  hasUnansweredTools() {
+    const t = this.turn, s = t?.nativeSessionId ? this.sessions.get(t.nativeSessionId) : undefined;
+    if (!t || !s) return false;
+    for (const row of s.turnRows.values())
+      if (!row.hidden && row.foregroundAt === t.textSequence) return true;
+    return false;
+  }
   /** A completed turn can preserve background tools. Only actual tool terminal events retire them. */
   finishTool(id: string, now = Date.now()) {
-    for (const s of this.sessions.values())
-      if (!s.replay && s.tools.has(id)) this.retireTool(s, id);
+    const native = this.turn?.nativeSessionId;
+    for (const [sid, s] of this.sessions)
+      if ((!native || sid === native) && !s.replay && s.tools.has(id)) this.retireTool(s, id);
     this.reconcileRecovery(now);
   }
   /** Reset pre-suspension clocks, including the final timer slice, but preserve fresh post-wake work. */
@@ -492,7 +534,7 @@ export class Watch {
     if (turn && messageOwned && u.sessionUpdate === "agent_message_chunk" &&
         content.type === "text" && typeof content.text === "string" && content.text.trim()) {
       turn.text = turn.trailingText = turn.resumed = true;
-      if (this.blocked && (!priorTool || priorTool.turn === turn)) this.blocked.texts++;
+      if (!priorTool || priorTool.turn === turn) turn.textSequence++;
     }
     if (turn && messageOwned && u.sessionUpdate === "agent_thought_chunk" &&
         content.type === "text" && typeof content.text === "string" && content.text.trim())
@@ -513,7 +555,7 @@ export class Watch {
         name,
         kind,
         turn: old ? old.turn : turn, // Carry-over tools retain their original owner.
-        textsAtStart: old ? old.textsAtStart : turn && this.blocked?.texts,
+        textsAtStart: old ? old.textsAtStart : turn?.textSequence,
         status:
           typeof u.status === "string" ? u.status : (old?.status ?? "pending"),
         detached:
@@ -522,12 +564,13 @@ export class Watch {
           (name === "schedule" && typeof input.CronExpression === "string" &&
             input.CronExpression.trim().length > 0),
       };
-      if (turn && tool.turn === turn && tool.status !== "canceled")
-        turn.resumed = true;
+      if (turn && tool.turn === turn && !s.turnRows.has(u.toolCallId))
+        s.turnRows.set(u.toolCallId, { hidden: false });
       if (["completed", "failed", "cancelled"].includes(tool.status)) {
         if (turn && tool.turn === turn && (u.status === "completed" || u.status === "failed")) {
           turn.results++;
           if (!tool.detached) {
+            s.turnRows.get(u.toolCallId)!.foregroundAt = turn.textSequence;
             turn[u.status]++;
             turn.trailingText = false;
           }
@@ -540,7 +583,7 @@ export class Watch {
   // Read-only observation: neither a recovery candidate nor a release of work.
   private blockedTurn(now: number): string | undefined {
     const t = this.turn, state = this.blocked, last = this.activity.lastActivityAt;
-    if (!t?.nativeSessionId || !state || state.reported || !state.texts || state.compacting ||
+    if (!t?.nativeSessionId || !state || state.reported || !t.textSequence || state.compacting ||
         t.responseAt !== undefined || t.replaced || t.canceled || t.stopTokens.size || this.stops.size ||
         last === undefined || now - last < (this.limits.blockedNotice ?? defaults.blockedNotice!)) return;
     const s = this.sessions.get(t.nativeSessionId);
@@ -554,7 +597,7 @@ export class Watch {
     }
     for (const [id, tool] of s.tools) {
       if (tool.turn !== t || tool.detached || tool.name !== "run_command" || tool.status === "canceled" ||
-          tool.textsAtStart === undefined || tool.textsAtStart >= state.texts || s.background.isPersistent(id)) continue;
+          tool.textsAtStart === undefined || tool.textsAtStart >= t.textSequence || s.background.isPersistent(id)) continue;
       state.reported = true;
       return t.turnId;
     }
