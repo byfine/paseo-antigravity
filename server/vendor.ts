@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AcpTransformer, AcpOptions, AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
 import type { ProviderMode, ProviderError, ProviderPersistence } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { mapToolCall } from "./tool-calls";
+import { mapToolCall, mapToolCallTimeline } from "./tool-calls";
 
 // Retain the official Paseo adapter's vendor mappings instead of reducing its capabilities.
 const commands = new Set([
@@ -30,6 +30,7 @@ type NativeModeMetadata = {
   isUnattended?: boolean;
 };
 type CompatibleTransformer = AcpTransformer & {
+  toolCallTimeline(call: AcpToolCallSnapshot, context: { sessionId: string }): ReturnType<typeof mapToolCallTimeline>;
   turnEnd(context: { stopReason: string; lastAssistantMessage?: string }):
     { state: "failed"; error: ProviderError } | null;
 };
@@ -104,6 +105,7 @@ export const vendor: CompatibleTransformer = {
     };
   },
   toolCall: mapToolCall,
+  toolCallTimeline: mapToolCallTimeline,
   sessionOpen({ persistence, systemPrompt, agentMetadata }) {
     return {
       metadata:

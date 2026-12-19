@@ -2,7 +2,7 @@ import type {
   AcpToolCallSnapshot,
   AcpTransformer,
 } from "@getpaseo/plugin/server/acp";
-import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 
 // Optional on newer hosts; keep the minimum public SDK importable.
@@ -11,6 +11,12 @@ const wrappedMcpInput = z.object({
   ServerName: z.string().min(1),
   ToolName: z.string().min(1),
   Arguments: z.json().optional(),
+});
+const updateSteps = z.object({
+  steps: z.array(z.object({
+    title: z.string(),
+    status: z.enum(["pending", "in_progress", "done", "completed", "skipped", "failed"]),
+  })),
 });
 const shellInput = z.object({ CommandLine: z.string() });
 const shellOutput = z.object({
@@ -38,6 +44,35 @@ function outputText(output: AcpToolCallSnapshot["output"]): string | undefined {
   const parsed = z.object({ content: z.string().optional(), text: z.string().optional() })
     .safeParse(output).data;
   return parsed?.content ?? parsed?.text;
+}
+
+type Todo = Extract<ProviderTimelineItem, { type: "todo" }>;
+
+export function mapUpdateStepsTodo(input: unknown): Todo | null {
+  const parsed = updateSteps.safeParse(input);
+  if (!parsed.success) return null;
+  const counts = new Map<string, number>();
+  const items: Todo["items"] = [];
+  for (const step of parsed.data.steps) {
+    const title = step.title.trim();
+    if (!title) continue;
+    const occurrence = (counts.get(title) ?? 0) + 1;
+    counts.set(title, occurrence);
+    // IDs survive status changes and cannot collide with literal "#2" suffixes.
+    const id = JSON.stringify([title, occurrence]);
+    const completed = step.status === "done" || step.status === "completed" || step.status === "skipped";
+    const text = step.status === "skipped" || step.status === "failed" ? `${title} (${step.status})` : title;
+    items.push({ id, text, completed,
+      status: completed ? "completed" : step.status === "in_progress" ? "in_progress" : "pending" });
+  }
+  return { type: "todo", id: "acp-plan", items };
+}
+
+export function mapToolCallTimeline(call: AcpToolCallSnapshot): { items: Todo[] } | undefined {
+  if (call.name !== "update_steps" || call.status === "failed") return undefined;
+  if (call.status === "pending" || call.status === "in_progress") return { items: [] };
+  const todo = mapUpdateStepsTodo(call.input);
+  return todo ? { items: [todo] } : undefined;
 }
 
 export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
