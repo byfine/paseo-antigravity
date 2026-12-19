@@ -30,7 +30,7 @@ jobs:
       # fail here rather than letting them skip.
       - run: gcc --version
       - run: pnpm typecheck
-      - name: pnpm test (SDK 0.17.3)
-        run: pnpm test
-      - name: pnpm test:current (SDK 0.22.0)
-        run: pnpm test:current
+      - name: pnpm test:coverage (SDK 0.17.3)
+        run: pnpm test:coverage
+      - name: pnpm test:coverage:current (SDK 0.22.0)
+        run: pnpm test:coverage:current
