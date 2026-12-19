@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import type {
@@ -19,7 +20,7 @@ import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
 import { prepareWindowsHelper, WindowsHelperError } from "./windows-job";
-import { createCatalogCacheKey, getCatalogCacheKey } from "./catalog-cache-key";
+import { createCatalogCacheKey, getCatalogCacheKey, invalidCatalogCwd } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
@@ -562,6 +563,8 @@ export function provider(
           }
           if (requestId !== undefined && requests.has(requestId))
             return Promise.reject(new Error("Request ID is already in use."));
+          if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
+            return Promise.reject(new Error(invalidCatalogCwd));
           if (!automatic) recovery.userInput(input);
           const reservation: RequestState = {
             type: input.type,
@@ -605,7 +608,7 @@ export function provider(
                 }
               : {
                   // sessions.cwd is an ACP query filter, not a launch directory.
-                  cwd: input.type === "catalog" && input.cwd ? input.cwd : homedir(),
+                  cwd: input.type === "catalog" && input.cwd !== undefined ? input.cwd : homedir(),
                   env: {},
                 };
           if (requestId !== undefined) requests.set(requestId, reservation);

@@ -113,7 +113,7 @@ function host(launch: ProviderLaunch, t: test.TestContext) {
     return catalog(connection, target.scope === "workspace" ? target.cwd : undefined);
   };
   const load = async (target: ProviderCatalogOptions, refresh = false) => {
-    const key = await cacheKey(target);
+    const key = await cacheKey(refresh ? { ...target, force: true } : target);
     if (refresh || dirty.delete(key) || !cached.has(key)) cached.set(key, discover(target));
     return cached.get(key)!;
   };
@@ -149,9 +149,35 @@ test("equivalent targets coalesce real SDK mock discovery, including subsequent 
     assert.equal(f.rows().filter(r => r.method === "session/new").length, round);
     assert.equal(f.rows().filter(r => r.method === "initialize").length, initialHandshakes + (round - 1) * 2);
   }
-  await h.load({ scope: "workspace", cwd: "/not-opened-because-cached" });
+  const workspace = f.targets[1];
+  assert.ok(workspace.scope === "workspace");
+  rmSync(workspace.cwd, { recursive: true });
+  const before = f.rows();
+  for (const force of [false, true])
+    await assert.rejects(h.load(workspace, force), /Catalog workspace directory is unavailable/);
+  assert.deepEqual(f.rows(), before, "a deleted target must not trigger a refresh or probe");
+  mkdirSync(workspace.cwd);
+  assert.deepEqual(await h.load(workspace), initial[0]);
   assert.equal(f.rows().filter(r => r.method === "session/new").length, 3);
   assert.ok(!f.rows().some(r => r.method === "session/prompt"));
+});
+
+test("invalid catalog cwd never starts a home probe, including direct requests and wrappers", async t => {
+  const f = fixture(t);
+  const launch = { ...f.launch, args: [...f.launch.args, "--settings", "./local.json"] };
+  const h = host(launch, t);
+  const c = await provider({ checkVersion: async () => "1.5.20" }).connect({ versions: [1], capabilities: [], launch });
+  t.after(() => c.close());
+  const before = f.rows();
+  for (const cwd of ["", "./relative"]) {
+    await assert.rejects(catalog(c, cwd), /Catalog workspace directory is unavailable/);
+    await assert.rejects(h.load({ scope: "workspace", cwd }), /Catalog workspace directory is unavailable/);
+  }
+  const deleted = f.targets[1];
+  assert.ok(deleted.scope === "workspace");
+  rmSync(deleted.cwd, { recursive: true });
+  await assert.rejects(h.load(deleted, true), /Catalog workspace directory is unavailable/);
+  assert.deepEqual(f.rows(), before);
 });
 
 test("custom launch falls back and preserves each workspace's process and ACP cwd", { timeout: 20000 }, async t => {

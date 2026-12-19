@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { basename, delimiter, isAbsolute } from "node:path";
-import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type { ProviderLaunch, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { modeMetadataFingerprint } from "./vendor";
 
 // Only the ordinary official CLI launch is known to have a cwd-independent
@@ -23,37 +24,51 @@ const pathVariables = [
 ];
 const pathListVariables = ["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"];
 
+export const invalidCatalogCwd = "Catalog workspace directory is unavailable.";
+
 /** A host-owned cache identity, not a second cache or an authentication check. */
 export function createCatalogCacheKey(
   providerId = "better-paseo-antigravity",
 ): NonNullable<ProviderRegistration["getCatalogCacheKey"]> {
-  return async ({ launch }) => {
-    if (!launch || !isAbsolute(launch.command) || basename(launch.command) !== "agy" ||
-        launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
-      return undefined;
-
-    // Equal relative paths can refer to different files in different workspaces.
-    // Empty single-path overrides use CLI/runtime defaults; path lists containing
-    // empty or relative entries conservatively retain the old per-target behavior.
-    for (const name of pathVariables) {
-      const value = launch.env[name];
-      if (value && !isAbsolute(value)) return undefined;
+  return async (target) => {
+    // Check even warm hits, forced refreshes and unshared wrapper launches.
+    // stat follows valid directory symlinks. Never expose its path-bearing errors.
+    if (target.scope === "workspace") {
+      const { cwd } = target;
+      if (typeof cwd !== "string" || !isAbsolute(cwd) ||
+          !(await stat(cwd).catch(() => undefined))?.isDirectory())
+        throw new Error(invalidCatalogCwd);
     }
-    for (const name of pathListVariables) {
-      const value = launch.env[name];
-      if (value !== undefined && value.split(delimiter).some(part => !isAbsolute(part)))
-        return undefined;
-    }
-
-    // Include ALL env values (not an authentication-variable allowlist). Sort by
-    // code unit rather than locale; preserve argv order. Never return/log raw
-    // credentials, paths or arguments. No filesystem reads or CLI probes here.
-    const env = Object.entries(launch.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    const digest = createHash("sha256")
-      .update(JSON.stringify([`${providerId}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args, env]))
-      .digest("hex");
-    return `v1:${digest}`;
+    return catalogDigest(providerId, target.launch);
   };
+}
+
+function catalogDigest(providerId: string, launch?: ProviderLaunch): string | undefined {
+  if (!launch || !isAbsolute(launch.command) || basename(launch.command) !== "agy" ||
+      launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
+    return undefined;
+
+  // Equal relative paths can refer to different files in different workspaces.
+  // Empty single-path overrides use CLI/runtime defaults; path lists containing
+  // empty or relative entries conservatively retain the old per-target behavior.
+  for (const name of pathVariables) {
+    const value = launch.env[name];
+    if (value && !isAbsolute(value)) return undefined;
+  }
+  for (const name of pathListVariables) {
+    const value = launch.env[name];
+    if (value !== undefined && value.split(delimiter).some(part => !isAbsolute(part)))
+      return undefined;
+  }
+
+  // Include ALL env values (not an authentication-variable allowlist). Sort by
+  // code unit rather than locale; preserve argv order. Never return/log raw
+  // credentials, paths or arguments. No filesystem reads or CLI probes here.
+  const env = Object.entries(launch.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const digest = createHash("sha256")
+    .update(JSON.stringify([`${providerId}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args, env]))
+    .digest("hex");
+  return `v1:${digest}`;
 }
 
 // Keep the default provider namespace and callback; metadata changes invalidate its cache.
