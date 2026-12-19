@@ -1,5 +1,21 @@
 # Better Paseo Antigravity validation
 
+## 0.14.0 release: Paseo 0.22.0 ACP parity, blocked-turn diagnostics (#22), and native todo / subagent cards
+
+- Fixes [#22](https://github.com/robbin/paseo-antigravity/issues/22):
+  - `Activity.incoming()` now rearms `[antigravity:quiet]` once per continuous silent interval on live turn progress (without periodic spam during sustained silence or rearming from replay, stale tool echoes, or failed writes), and adds content-free `trailingText` and allowlisted `openToolNames` (`run_command`, `invoke_subagent`, `schedule`, `other`) while preserving `turnMetadata()`.
+  - Added an independent, non-destructive `antigravity-blocked-turn` warning notice (default 5-minute threshold, decoupled from SSE stall-recovery settings) emitted at most once per turn when an open, non-daemon `run_command` started before a reply holds an in-flight turn silent, while suppressing replay, approvals/elicitations, active compaction, Stop/cancel, replacement, deferred/steered turns, and sleep/clock jumps.
+- Paseo `v0.22.0` ACP alignment (keeping `requirements.paseo >= 0.17.3` and the root `0.17.3` baseline SDK intact):
+  - `update_steps` → native Paseo `todo` items (`id: "acp-plan"`) via `toolCallTimeline` on supported hosts, with graceful tool-card fallback on `0.17.3` and on failed/malformed inputs. Watch scopes SDK tool events to the bound native session (preventing cross-session retirement), retires autonomous and turn-owned hidden calls cleanly on turn settlement or idle Stop without leaving stale `cancelTools` deadlines, and keeps `antigravity-empty` / `antigravity-tool-only` accurate (including late todo frames from retired calls).
+  - Bounded `plain_text` (`icon: "bot"`) cards for `invoke_subagent`, `send_message`, `manage_subagents`, and `define_subagent`, with wire-level `SubagentDefinitions` redaction before SDK permission/tool handling so `define_subagent.SystemPrompt` and failure echoes never leak through permission prompts, sparse/title-only frames, or error fields, while leaving MCP tools untouched.
+  - `server/usage.ts` now accepts optional model-only `bucket.window` fields (`getpaseo/paseo#12343`) and declares `locatorEnvKeys: ["ANTIGRAVITY_HOME"]` (`#13420`) while preserving automatic host usage refresh and per-provider isolation.
+  - `server/catalog-cache-key.ts` validates explicit `scope: "workspace"` directories via `stat` before cache lookup (`getpaseo/paseo#13788`) and throws a fixed path-free error on deleted/invalid targets without poisoning shared catalogs or falling back to home.
+  - `server/provider.ts` handles negotiated `request.cancel` for `catalog`/`sessions` probes without tripping duplicate-ID checks or touching Stop/open reservations.
+  - `server/vendor.ts` enables `loadReplayEndsAtResponse: () => true` alongside `loadReplayQuietPeriodMs: 0` and `LoadBoundary` so live updates stay ordered after `session.opened` even when initial mode configuration is slow.
+- `tests/sdk-current` upgraded to `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.0` (with `/server/usage` redirected in `tests/sdk-current/register.ts`), adding regressions for one-shot `schedule()` timers (locking [#21](https://github.com/robbin/paseo-antigravity/issues/21) until upstream SDK support lands) and ACP text attachments.
+- macOS release checks (2026-12-19): `pnpm typecheck` and `git diff --check` passed. `pnpm test` (SDK `0.17.3`): 934 passed, 10 Windows-only skipped, 0 failed. `pnpm test:questions`: 33 passed, 0 failed. `pnpm test:current` (SDK `0.22.0`): 976 passed, 10 Windows-only skipped, 0 failed.
+- Scope limits: no interactive desktop/mobile UI testing, live `agy` load testing, or Windows CI run during local release preparation; full Antigravity `transcript.jsonl` subsession tailing (`getpaseo/paseo#11990`) remains deferred pending a dedicated opt-in design respecting the plugin's privacy boundary.
+
 ## 0.13.1 release: schema-guided JSON container argument coercion in Paseo MCP lazy proxy
 
 - With native lazy loading on `agy >= 1.5.26`, `call_mcp_tool` does not enforce nested tool schemas. The model sometimes sent `create_agent.settings` as a JSON string, which Paseo rejected because it expected an object.
