@@ -77,13 +77,66 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
     }
   }
   const detail = mapNativeDetail(call);
+  if (detail?.type === "plain_text") {
+    // Both SDKs copy snapshot.output into failed rows, bypassing detail.
+    // Never fall back to a raw definition or its possibly echoed output.
+    if (call.name === "define_subagent") return { ...call, input: null, output: null, detail };
+    if (call.status === "failed") return { ...call, output: agentOutput(call.output) ?? null, detail };
+  }
   return detail ? { ...call, detail } : call;
 };
+
+function clipped(value: string, limit: number): string {
+  if (value.length <= limit) return value;
+  return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+}
+
+function field(value: unknown, limit = 4096): string | undefined {
+  if (typeof value !== "string") return;
+  const text = value.trim();
+  return text ? clipped(text, limit) : undefined;
+}
+
+function agentOutput(value: AcpToolCallSnapshot["output"]) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return field(value);
+  return field(value.content) ?? field(value.text) ?? field(value.output);
+}
+
+function botCard(label: string, ...sections: (string | undefined)[]): ProviderToolCallDetail {
+  const text = sections.filter(Boolean).join("\n\n");
+  return { type: "plain_text", icon: "bot", label: clipped(label, 120),
+    ...(text ? { text: clipped(text, 4096) } : {}) };
+}
 
 function mapNativeDetail(
   call: AcpToolCallSnapshot,
 ): ProviderToolCallDetail | undefined {
+  const args = call.input && typeof call.input === "object" && !Array.isArray(call.input) ? call.input : {};
   switch (call.name) {
+    case "invoke_subagent": {
+      const role = field(args.Role), type = field(args.TypeName), model = field(args.Model);
+      const workspace = field(args.Workspace);
+      const label = [role ?? type ?? "Invoke subagent", model && `(${model})`].filter(Boolean).join(" ");
+      const header = [role && `Role: ${role}`, type && `Type: ${type}`,
+        model && `Model: ${model}`, workspace && `Workspace: ${workspace}`].filter(Boolean).join("\n");
+      return botCard(label, header, field(args.Prompt), agentOutput(call.output));
+    }
+    case "send_message": {
+      const recipient = field(args.Recipient);
+      return botCard(recipient ? `To ${recipient}` : "Send message", field(args.Message));
+    }
+    case "manage_subagents": {
+      const action = field(args.Action);
+      const ids = Array.isArray(args.ConversationIds)
+        ? args.ConversationIds.slice(0, 32).map(id => field(id, 128)).filter(Boolean) : [];
+      const more = Array.isArray(args.ConversationIds) && args.ConversationIds.length > 32;
+      const count = ids.length ? ` (${ids.length}${more ? "+" : ""})` : "";
+      const header = [action && `Action: ${action}`,
+        ids.length && `Conversation IDs: ${ids.join(", ")}${more ? ", …" : ""}`].filter(Boolean).join("\n");
+      return botCard((action ?? "Manage subagents") + count, header, agentOutput(call.output));
+    }
+    case "define_subagent":
+      return botCard(field(args.Name) ?? "Define subagent", field(args.Description));
     case "run_command": {
       const input = shellInput.safeParse(call.input).data;
       if (!input) break;

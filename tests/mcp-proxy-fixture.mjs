@@ -44,6 +44,22 @@ async function listTools() {
   }
 }
 
+function subagentCards() {
+  for (const [name, rawInput] of [
+    ["invoke_subagent", { Role: "reviewer", Prompt: "Check tests" }],
+    ["send_message", { Recipient: "reviewer", Message: "Hello" }],
+    ["manage_subagents", { Action: "list" }],
+    ["define_subagent", { Name: "reviewer", Description: "Review code", SystemPrompt: "PRIVATE_SYSTEM" }],
+  ]) {
+    update({ sessionUpdate: "tool_call", toolCallId: name, name, title: name, status: "pending", rawInput });
+    const failed = name === "define_subagent";
+    update({ sessionUpdate: "tool_call_update", toolCallId: name,
+      status: failed ? "failed" : "completed", rawOutput: failed ? "PRIVATE_SYSTEM" : "ok" });
+  }
+  update({ sessionUpdate: "tool_call", ...call, status: "completed",
+    rawInput: { name: "send_message", arguments: { Message: "MCP" } } });
+}
+
 let prompt;
 readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   const m = JSON.parse(line);
@@ -69,7 +85,8 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
         ? readFileSync(process.env.WIRE_FILE, "utf8").trim().split("\n")
           .map(line => JSON.parse(line)).findLast(entry => entry.history)?.history
         : undefined;
-      update({ sessionUpdate: "tool_call", ...call, ...(history ?? { status: "completed", rawOutput: "killed" }) });
+      if (process.env.SCENARIO === "subagent-cards") subagentCards();
+      else update({ sessionUpdate: "tool_call", ...call, ...(history ?? { status: "completed", rawOutput: "killed" }) });
       // An approval that was still pending when the session was saved is asked again.
       if (process.env.SCENARIO.startsWith("load-permission"))
         send({ id: "restored", method: "session/request_permission", params: { sessionId: m.params.sessionId,
@@ -92,6 +109,10 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     if (process.env.SCENARIO === "crash") process.exit(7);
     prompt = m.id;
     if (process.env.SCENARIO === "hang") return;
+    if (process.env.SCENARIO === "subagent-cards") {
+      subagentCards();
+      return reply({ stopReason: "end_turn" });
+    }
     update({ sessionUpdate: "tool_call", ...call, status: "pending" });
     return send({ id: "approval", method: "session/request_permission", params: {
       sessionId: "native",
