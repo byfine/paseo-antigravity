@@ -34,6 +34,7 @@ type CompatibleTransformer = AcpTransformer & {
     { state: "failed"; error: ProviderError } | null;
 };
 type CompatibleOptions = AcpOptions & {
+  loadReplayEndsAtResponse: () => boolean;
   includeToolCall: (toolCall: AcpToolCallSnapshot) => boolean;
   autoAcceptMode: NonNullable<AcpOptions["autoAcceptMode"]> & {
     mode: ProviderMode & { permissionTier: "dangerous" };
@@ -118,8 +119,10 @@ export const options: CompatibleOptions = {
   perModelThinkingOptions: true,
   waitForInitialCommands: true,
   initialCommandsTimeoutMs: 1000,
-  // agy >=1.5.15 completes history before the load reply. Keep autonomous
-  // output visible between restoration and the next user prompt.
+  // agy >=1.5.15 finishes history before the load reply. New SDKs also
+  // hold live updates until session.opened (initial configuration can be
+  // slow). Older SDKs rely on LoadBoundary and the zero quiet period.
+  loadReplayEndsAtResponse: () => true,
   loadReplayQuietPeriodMs: 0,
   deferTurnOnRunningTools: {
     keepsTurnOpen(tool) {
