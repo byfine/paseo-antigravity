@@ -123,12 +123,16 @@ export class Watch {
   private stallThresholdMs(): number {
     return this.stallConfig ? this.stallConfig().stallMs : (this.limits.stall ?? defaults.stall!);
   }
-  private counts() {
+  private counts(openToolNames?: (string | undefined)[]) {
     let openPrompts = 0, openTools = 0, approvals = 0;
     for (const s of this.sessions.values()) {
       if (s.replay) continue;
       openPrompts += s.prompts.size;
-      openTools += [...s.tools.values()].filter(t => !t.detached).length;
+      for (const tool of s.tools.values()) {
+        if (tool.detached) continue;
+        openTools++;
+        openToolNames?.push(tool.name);
+      }
       approvals += s.approvals.size;
     }
     // Restored permissions count even during replay for Stop admission.
@@ -554,8 +558,10 @@ export class Watch {
       backgroundTurnTasks += counts.turn;
       backgroundTransportTasks += counts.transport;
     }
+    const openToolNames: (string | undefined)[] = [];
     const failure = this.activity.check(now, this.limits.cancel, {
-      ...this.counts(), backgroundTasks: backgroundTurnTasks + backgroundTransportTasks,
+      ...this.counts(openToolNames), openToolNames, trailingText: this.turn?.trailingText,
+      backgroundTasks: backgroundTurnTasks + backgroundTransportTasks,
       backgroundTurnTasks, backgroundTransportTasks, recoveryBlockedBy: this.recoveryBlockReasons(),
     }, (token) => this.stopAwaitingWireCancel(token));
     if (failure) return {failure};
