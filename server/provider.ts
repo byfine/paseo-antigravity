@@ -271,12 +271,13 @@ export function provider(
           maxContinuations: testOptions.recovery?.maxContinuations ?? STALL_RECOVERY_DEFAULTS.maxContinuations,
         };
       };
+      const pending = (sessionId: string) => (replacements.get(sessionId)?.size ?? 0) > 0 ||
+        [...requests.values()].some(r => r.sessionId === sessionId);
       const recovery = new Recovery({
         transport: sessionId => transports.get(sessionId),
         // Do not enqueue an automatic prompt behind configure/open/close work in
         // the SDK mutation lane: an admitted queued prompt cannot be retracted.
-        pending: sessionId => (replacements.get(sessionId)?.size ?? 0) > 0 ||
-          [...requests.values()].some(r => r.sessionId === sessionId),
+        pending,
         send: input => connection.send(input, true),
         emit,
       }, testOptions.limits?.stall ?? defaults.stall!, {
@@ -386,6 +387,20 @@ export function provider(
             () => {
               const cfg = getRecoveryConfig();
               return { enabled: cfg.enabled, stallMs: cfg.stallMs };
+            },
+            turnId => {
+              const { sessionId } = context;
+              if (closed || !sessionId || transports.get(sessionId) !== transport || !transport.usable ||
+                  transport.watch.turn?.turnId !== turnId) return;
+              if (pending(sessionId)) {
+                transport.watch.deferBlockedNotice(turnId);
+                return;
+              }
+              emit({ type: "session.notice", sessionId, notice: {
+                id: "antigravity-blocked-turn",
+                severity: "warning",
+                title: "Antigravity has been silent for 5 minutes after replying. A run_command tool is still open. Check whether it is still running, or use Stop if needed.",
+              } });
             },
           );
           if (context.sessionId) transports.set(context.sessionId, transport);

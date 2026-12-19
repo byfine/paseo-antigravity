@@ -20,7 +20,7 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     if (scenario === "ignore") process.on("SIGTERM", () => {});
     if (m.method === "session/load" && scenario.startsWith("history-")) background(scenario.slice(8));
     reply(m.method === "session/new" ? {sessionId: "native", configOptions: [],
-      ...(scenario === "slow-config" ? {modes: {currentModeId: "default", availableModes: [{id: "default", name: "Default"}, {id: "other", name: "Other"}]}} : {})} : {});
+      ...((scenario === "slow-config" || scenario === "blocked-command") ? {modes: {currentModeId: "default", availableModes: [{id: "default", name: "Default"}, {id: "other", name: "Other"}]}} : {})} : {});
     update({sessionUpdate: "available_commands_update", availableCommands: []});
     if (scenario === "blocked-write") {
       process.stdin.pause();
@@ -82,6 +82,13 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     if (scenario === "stream") {
       let count = 0;
       const timer = setInterval(() => {text("thinking", ++count % 2 === 1); if (count === 12) {clearInterval(timer); finish();}}, 30);
+      return;
+    }
+    if (scenario === "blocked-command" || scenario === "blocked-exit") {
+      tool({status: "in_progress", name: "run_command", rawInput: {CommandLine: "PRIVATE_COMMAND"},
+        rawOutput: "Tool is running as a background task; task id: PRIVATE_JOB"});
+      text("PRIVATE_REPLY");
+      if (scenario === "blocked-exit") process.stdout.write("", () => process.exit(17));
       return;
     }
     if (scenario === "foreground") {tool({status: "in_progress", name: "run_command"}); return;}

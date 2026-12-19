@@ -74,9 +74,10 @@ export function createTransport(
   onFailure: (message: string) => void = () => {},
   onStall: (turnId: string) => void = () => {},
   stallConfig?: () => StallWatchConfig,
+  onBlockedTurn: (turnId: string) => void = () => {},
 ): OwnedTransport {
   for (const [key, value] of Object.entries(limits)) {
-    if ((key === "quietDiag" || key === "stall") && value === undefined) continue;
+    if ((key === "quietDiag" || key === "stall" || key === "blockedNotice") && value === undefined) continue;
     if (value === undefined || !Number.isFinite(value) || value <= 0)
       throw new Error("Watch time limits must be positive numbers.");
   }
@@ -275,7 +276,7 @@ export function createTransport(
   const interval = Math.max(
     10,
     Math.min(500, limits.startup, limits.cancel, limits.quietDiag ?? 120_000,
-      limits.stall ?? defaults.stall!),
+      limits.stall ?? defaults.stall!, limits.blockedNotice ?? defaults.blockedNotice!),
   );
   let lastTick = Date.now();
   const timer = setInterval(() => {
@@ -286,6 +287,8 @@ export function createTransport(
     const result = watch.check(now);
     if (result.failure) fail(result.failure);
     else if (result.stall && !closed && !failure && !ending) onStall(result.stall);
+    else if (result.blockedTurn && !closed && !failure && !ending && !exitInfo && !treeExited)
+      onBlockedTurn(result.blockedTurn);
   }, interval);
   timer.unref();
   const source = new ReadableStream<AcpStreamMessage>({

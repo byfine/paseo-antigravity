@@ -7,6 +7,7 @@ export interface Limits {
   startup: number;
   cancel: number;
   quietDiag?: number;
+  blockedNotice?: number;
   stall?: number;
 }
 export interface StallWatchConfig {
@@ -17,6 +18,7 @@ export const defaults: Limits = {
   startup: 90_000,
   cancel: 5_000,
   stall: 300_000,
+  blockedNotice: 300_000,
 };
 export type StopSource = "user" | "recovery";
 type Id = string | number;
@@ -61,6 +63,8 @@ interface Call {
   turn?: Turn;
 }
 interface Tool {
+  // Ordinal, not wall time: an entire batch can arrive in the same millisecond.
+  textsAtStart?: number;
   status: string;
   detached: boolean;
   name?: string;
@@ -79,7 +83,7 @@ interface Session {
   messages: Map<string, Turn | "retired">;
   background: BackgroundTasks;
 }
-export type WatchResult = { failure?: string; stall?: string };
+export type WatchResult = { failure?: string; stall?: string; blockedTurn?: string };
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -110,6 +114,7 @@ export class Watch {
   private recoveryDisabled = false;
   private quietSince?: number;
   private stallReported = false;
+  private blocked?: { texts: number; compacting: boolean; reported: boolean };
   readonly activity: Activity;
   constructor(
     readonly limits: Limits = defaults,
@@ -255,6 +260,7 @@ export class Watch {
   dispose() {
     // Preserve turn diagnostics until the SDK's late terminal events arrive.
     for (const token of this.stops.keys()) this.settleStop(token, "disposed");
+    this.blocked = undefined;
     this.activity.clear();
   }
   endTurn(turnId: string, outcome: boolean | "completed" | "canceled" | "failed" = true) {
@@ -272,6 +278,7 @@ export class Watch {
         !s.prompts.size && !s.approvals.size && !s.cancelPrompts.size &&
         !s.cancelTools.size && !s.cancelApprovals.size && [...s.tools.values()].every(tool => tool.detached))
       s.background.endTurn(turnId);
+    this.blocked = undefined;
     this.turn = undefined;
     this.quietSince = undefined;
     this.activity.end();
@@ -280,6 +287,7 @@ export class Watch {
     // Release only scopes marked by normal completion or clean USER cancellation.
     // Automatic cancellation alone cannot discharge its canceled scope.
     for (const s of this.sessions.values()) s.background.startTurn(turnId);
+    this.blocked = { texts: 0, compacting: false, reported: false };
     this.activity.start(turnId, now);
     this.recoveryDisabled = false;
     this.quietSince = undefined;
@@ -482,13 +490,17 @@ export class Watch {
     if (turn && (!priorTool || priorTool.turn === turn) && messageOwned)
       this.activity.incoming(u.sessionUpdate, now);
     if (turn && messageOwned && u.sessionUpdate === "agent_message_chunk" &&
-        content.type === "text" && typeof content.text === "string" && content.text.trim())
+        content.type === "text" && typeof content.text === "string" && content.text.trim()) {
       turn.text = turn.trailingText = turn.resumed = true;
+      if (this.blocked && (!priorTool || priorTool.turn === turn)) this.blocked.texts++;
+    }
     if (turn && messageOwned && u.sessionUpdate === "agent_thought_chunk" &&
         content.type === "text" && typeof content.text === "string" && content.text.trim())
       turn.resumed = true;
-    if (turn && u.sessionUpdate === "compaction_update" && u.status === "completed")
-      turn.compacted = true;
+    if (turn && u.sessionUpdate === "compaction_update") {
+      if (this.blocked) this.blocked.compacting = !["completed", "failed", "cancelled", "canceled"].includes(String(u.status));
+      if (u.status === "completed") turn.compacted = true;
+    }
     if (
       turn &&
       (u.sessionUpdate === "compaction_update" || u.sessionUpdate === "compaction_summary_chunk")
@@ -501,6 +513,7 @@ export class Watch {
         name,
         kind,
         turn: old ? old.turn : turn, // Carry-over tools retain their original owner.
+        textsAtStart: old ? old.textsAtStart : turn && this.blocked?.texts,
         status:
           typeof u.status === "string" ? u.status : (old?.status ?? "pending"),
         detached:
@@ -523,6 +536,32 @@ export class Watch {
       }
       else s.tools.set(u.toolCallId, tool);
     }
+  }
+  // Read-only observation: neither a recovery candidate nor a release of work.
+  private blockedTurn(now: number): string | undefined {
+    const t = this.turn, state = this.blocked, last = this.activity.lastActivityAt;
+    if (!t?.nativeSessionId || !state || state.reported || !state.texts || state.compacting ||
+        t.responseAt !== undefined || t.replaced || t.canceled || t.stopTokens.size || this.stops.size ||
+        last === undefined || now - last < (this.limits.blockedNotice ?? defaults.blockedNotice!)) return;
+    const s = this.sessions.get(t.nativeSessionId);
+    if (!s || [...s.prompts].filter(id => {
+      const call = this.calls.get(id);
+      return call?.turn === t && call.session === t.nativeSessionId;
+    }).length !== 1) return;
+    for (const session of this.sessions.values()) {
+      if (session.replay || session.approvals.size || session.cancelPrompts.size ||
+          session.cancelTools.size || session.cancelApprovals.size) return;
+    }
+    for (const [id, tool] of s.tools) {
+      if (tool.turn !== t || tool.detached || tool.name !== "run_command" || tool.status === "canceled" ||
+          tool.textsAtStart === undefined || tool.textsAtStart >= state.texts || s.background.isPersistent(id)) continue;
+      state.reported = true;
+      return t.turnId;
+    }
+  }
+  /** A pending host mutation can defer delivery; never retry an emitted notice. */
+  deferBlockedNotice(turnId: string) {
+    if (this.turn?.turnId === turnId && this.blocked) this.blocked.reported = false;
   }
   private stopAwaitingWireCancel(token: number): boolean {
     const delivery = this.stops.get(token)?.delivery;
@@ -573,7 +612,8 @@ export class Watch {
       this.stallReported = true;
       return {stall: this.turn!.turnId};
     }
-    return {};
+    const blockedTurn = this.blockedTurn(now);
+    return blockedTurn === undefined ? {} : { blockedTurn };
   }
 }
 
