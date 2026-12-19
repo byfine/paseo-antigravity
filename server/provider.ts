@@ -33,6 +33,8 @@ import { ambiguousServer } from "./mcp-tools";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
 interface RequestState {
+  type: ProviderInput["type"];
+  cancelling?: boolean;
   failure?: string;
   sessionId?: string;
   /** A `session.open` that has not settled; "proxied" when it may get the Paseo MCP proxy. */
@@ -48,6 +50,8 @@ interface ProxyStart {
   /** Paseo itself has a tool named like a meta-tool. */
   upstreamOwnsNames?: boolean;
 }
+// Added after our minimum SDK. Only negotiated connections accept this input.
+type Cancel = { type: "request.cancel"; requestId: string };
 type SessionOpen = Extract<ProviderInput, { type: "session.open" }>;
 
 export function provider(
@@ -70,6 +74,7 @@ export function provider(
     statusTimeoutMs?: number;
     // Explicit dependency injection for mock executables, never a daemon setting.
     checkVersion?: typeof checkCliVersion;
+    runAcpProvider?: typeof runAcpProvider;
     prepareHelper?: () => Promise<unknown>;
   } = {},
 ): ProviderRegistration {
@@ -330,7 +335,7 @@ export function provider(
         void done.then(() => starting.delete(entry));
         return done;
       };
-      const shim = runAcpProvider({
+      const shim = (testOptions.runAcpProvider ?? runAcpProvider)({
         id,
         label,
         acpOptions: options,
@@ -409,6 +414,22 @@ export function provider(
         await Promise.allSettled([...owned].map((t) => t.close()));
         throw e;
       }
+      const cancel = async (input: Cancel) => {
+        if (!core.capabilities.includes("request.cancel")) return;
+        const original = requests.get(input.requestId);
+        if (!original || original.cancelling ||
+            (original.type !== "catalog" && original.type !== "sessions")) return;
+        original.cancelling = true;
+        try {
+          await (core as ProviderConnection & { send(input: Cancel): Promise<void> }).send(input);
+        } catch (error) {
+          original.cancelling = false;
+          throw error;
+        }
+        // The SDK suppresses aborted probes' terminal events. A racing reply
+        // may already have released this ID and the host may have reused it.
+        if (requests.get(input.requestId) === original) requests.delete(input.requestId);
+      };
       const off = core.onEvent((e) => {
         const wireStopReason = "sessionId" in e
           ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
@@ -417,11 +438,19 @@ export function provider(
         if ((e.type === "request.completed" || e.type === "request.failed" ||
             e.type === "catalog" || e.type === "sessions" || e.type === "session.ready") &&
             typeof e.requestId === "string") {
-          // An open that settled before any agy process started leaves nothing to own its proxy.
           const settled = requests.get(e.requestId);
+          // ACP publishes probe results (including failures) from the async
+          // dispatch that admitted them. A late reply must not settle a new
+          // probe or Stop that has since taken the same host ID.
+          const origin = scope.getStore()?.request;
+          if ((origin?.type === "catalog" || origin?.type === "sessions") && origin !== settled) return;
+          if ((e.type === "catalog" || e.type === "sessions") && settled?.type !== e.type) return;
+          // An open that settled before any agy process started leaves nothing to own its proxy.
           if (settled?.proxy && !settled.proxyOwned) void releaseProxy(settled.proxy);
           requests.delete(e.requestId);
-          settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
+          if (settled?.type === "session.interrupt")
+            settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
+          if (settled?.cancelling) return;
         }
         if (e.type === "session.prompt_result")
           forgetReplacement(e.sessionId, e.clientMessageId);
@@ -504,8 +533,9 @@ export function provider(
             listeners.delete(l);
           };
         },
-        send(input: ProviderInput, automatic = false): Promise<void> {
+        send(input: ProviderInput | Cancel, automatic = false): Promise<void> {
           if (closed) return Promise.reject(new Error("Provider is closed."));
+          if (input.type === "request.cancel") return cancel(input);
           const requestId = "requestId" in input && typeof input.requestId === "string"
             ? input.requestId : undefined;
           const target = mcpProxyTarget(input);
@@ -523,7 +553,7 @@ export function provider(
             // Only the dispatch waits. The request ID is taken now, as for any request.
             if (requestId !== undefined && requests.has(requestId))
               return Promise.reject(new Error("Request ID is already in use."));
-            const held: RequestState = { sessionId: gatedSession };
+            const held: RequestState = { type: input.type, sessionId: gatedSession };
             if (requestId !== undefined) requests.set(requestId, held);
             return gate.then(() => {
               if (requestId !== undefined && requests.get(requestId) === held) requests.delete(requestId);
@@ -534,6 +564,7 @@ export function provider(
             return Promise.reject(new Error("Request ID is already in use."));
           if (!automatic) recovery.userInput(input);
           const reservation: RequestState = {
+            type: input.type,
             sessionId: "sessionId" in input ? input.sessionId : undefined,
             ...(input.type === "session.open" ? { open: target ? "proxied" as const : "plain" as const } : {}),
           };
