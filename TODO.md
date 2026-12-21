@@ -20,7 +20,11 @@ Following Google Antigravity's December 1, 2026 Terms of Service update permitti
 
 ## Explicitly out of scope
 
-- Reading or writing OS Keychain / Credential Manager slots for multi-account switching.
-- Calling undocumented internal Google Cloud Code endpoints (`daily-cloudcode-pa.googleapis.com/v1internal`) or polling quota in the background.
+The only local session-file exception is `local-activity`: off by default, strictly read-only, and limited to `transcript.jsonl` and `.system_generated/swarm/` for this plugin's own local sessions and their native children. It supplies Paseo subsessions, the Swarm Board and the optional composer pill. Turning it off stops collection; re-enabling starts from current state and transcript ends, without replaying the gap.
+
+The following remain prohibited:
+
+- Reading or writing OS Keychain / Credential Manager entries or other stored credentials.
+- Calling private internal APIs, including undocumented Google Cloud Code endpoints (`daily-cloudcode-pa.googleapis.com/v1internal`) or polling quota in the background.
 - Reading private native session databases or depending on undocumented Paseo host modules for cosmetic enhancements.
 - Disabling or forcibly rerouting Antigravity's native subagents.

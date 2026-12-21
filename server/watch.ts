@@ -1,5 +1,6 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { Activity } from "./activity";
+import { BOARD_TOOLS } from "./board-tools";
 import { BackgroundTasks } from "./background-tasks";
 import { relayedSubagentToolCallId } from "./vendor";
 
@@ -95,6 +96,12 @@ const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+const TRACKED_TITLES = new Set([
+  "run_command",
+  "invoke_subagent",
+  "schedule",
+  ...BOARD_TOOLS,
+]);
 
 function isBareCompactPrompt(prompt: unknown): boolean {
   if (!Array.isArray(prompt) || prompt.length === 0) return false;
@@ -168,6 +175,54 @@ export class Watch {
     const c = this.counts();
     return !this.turn && this.safeWorkState() &&
       c.openPrompts === 0 && c.openTools === 0 && c.approvals === 0;
+  }
+  /** Return the unique open prompt wire id eligible for native wire steer, if any. */
+  steerTarget(nativeSessionId?: string): Id | undefined {
+    const t = this.turn;
+    if (!t?.nativeSessionId || t.responseAt !== undefined || t.canceled || t.stopTokens.size || this.stops.size)
+      return undefined;
+    const target = nativeSessionId ?? t.nativeSessionId;
+    if (target !== t.nativeSessionId) return undefined;
+    for (const s of this.sessions.values())
+      if (s.replay || s.cancelPrompts.size || s.cancelTools.size || s.cancelApprovals.size) return undefined;
+    const c = this.counts();
+    if (c.openPrompts !== 1 || c.approvals !== 0) return undefined;
+    const s = this.sessions.get(target);
+    if (!s || s.prompts.size !== 1) return undefined;
+    return s.prompts.values().next().value;
+  }
+  // Register the still-unanswered RPC before settling the predecessor. It has
+  // no SDK turn of its own, but remains visible to Stop and canContinue().
+  retainSteer(sessionId: string, fromId: Id, wireId: Id, now: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s?.prompts.has(fromId) || this.calls.has(wireId)) throw new Error("Lost pending steer");
+    this.calls.set(wireId, { method: "session/prompt", session: sessionId, at: now });
+    s.prompts.add(wireId);
+    const cancelAt = s.cancelPrompts.get(fromId);
+    if (cancelAt !== undefined) s.cancelPrompts.set(wireId, cancelAt);
+  }
+
+  /** Transfer active prompt tracking across a native wire steer without ending the turn. */
+  handoffPrompt(sessionId: string, fromId: Id, toId: Id, now: number): boolean {
+    const s = this.sessions.get(sessionId);
+    const call = this.calls.get(fromId);
+    if (!s || !call || call.method !== "session/prompt" || call.session !== sessionId ||
+        !this.turn || call.turn !== this.turn || !s.prompts.has(fromId) || this.calls.has(toId))
+      return false;
+    this.calls.delete(fromId);
+    this.calls.set(toId, call);
+    s.prompts.delete(fromId);
+    s.prompts.add(toId);
+    const cancelAt = s.cancelPrompts.get(fromId);
+    if (cancelAt !== undefined) {
+      s.cancelPrompts.delete(fromId);
+      s.cancelPrompts.set(toId, cancelAt);
+    }
+    this.turn.trailingText = false;
+    this.quietSince = undefined;
+    this.activity.resetQuiet(now);
+    this.reconcileRecovery(now);
+    return true;
   }
   /** Authoritative per-turn wire progress; ignores replay, retired echoes, and prior-turn tools. */
   turnProgress(turnId: string): { resumed: boolean; progress: boolean } {
@@ -402,6 +457,7 @@ export class Watch {
       for (const [id, at] of s.cancelApprovals)
         s.cancelApprovals.set(id, rebase(at));
     }
+    return rebase;
   }
   observe(direction: "out" | "in", frame: AcpStreamMessage, now: number): void {
     this.observeFrame(direction, frame, now);
@@ -505,7 +561,7 @@ export class Watch {
       if (m.method === "session/request_permission" && !s.replay && typeof tool.toolCallId === "string" &&
           !relayedSubagentToolCallId.test(tool.toolCallId)) {
         const name = typeof tool.name === "string" ? tool.name :
-          (typeof tool.title === "string" && ["run_command", "invoke_subagent", "schedule"].includes(tool.title) ? tool.title : undefined);
+          (typeof tool.title === "string" && TRACKED_TITLES.has(tool.title) ? tool.title : undefined);
         const kind = typeof tool.kind === "string" ? tool.kind : undefined;
         s.background.observe(tool.toolCallId, name, tool,
           this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined, kind);
@@ -523,7 +579,7 @@ export class Watch {
         (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update")) return;
     const priorTool = typeof u.toolCallId === "string" ? s.tools.get(u.toolCallId) : undefined;
     const name = typeof u.name === "string" ? u.name : priorTool?.name ??
-      (typeof u.title === "string" && ["run_command", "invoke_subagent", "schedule"].includes(u.title) ? u.title : undefined);
+      (typeof u.title === "string" && TRACKED_TITLES.has(u.title) ? u.title : undefined);
     const kind = typeof u.kind === "string" ? u.kind : priorTool?.kind;
     const isTextOrThought =
       u.sessionUpdate === "agent_message_chunk" || u.sessionUpdate === "agent_thought_chunk";
@@ -637,6 +693,14 @@ export class Watch {
     const s = this.sessions.get(delivery.sessionId);
     return Boolean(s && (s.cancelPrompts.size || s.cancelTools.size || s.cancelApprovals.size));
   }
+  cancelFailure(now: number): string | undefined {
+    for (const s of this.sessions.values()) {
+      for (const targets of [s.cancelPrompts, s.cancelTools, s.cancelApprovals])
+        for (const at of targets.values())
+          if (now - at >= this.limits.cancel)
+            return "Antigravity did not finish the cancel request in time; closed this session process without resending the message.";
+    }
+  }
   check(now: number): WatchResult {
     for (const call of this.calls.values()) {
       if (
@@ -647,18 +711,8 @@ export class Watch {
           failure: `Antigravity timed out during ${call.method}. Check the local CLI and network, then refresh the session.`,
         };
     }
-    for (const s of this.sessions.values()) {
-      if (
-        [...s.cancelPrompts.values(), ...s.cancelTools.values(),
-          ...s.cancelApprovals.values()].some(
-          (at) => now - at >= this.limits.cancel,
-        )
-      )
-        return {
-          failure:
-            "Antigravity did not finish the cancel request in time; closed this session process without resending the message.",
-        };
-    }
+    const cancelFailure = this.cancelFailure(now);
+    if (cancelFailure) return { failure: cancelFailure };
     let backgroundTurnTasks = 0, backgroundTransportTasks = 0;
     for (const s of this.sessions.values()) {
       const counts = s.background.counts();

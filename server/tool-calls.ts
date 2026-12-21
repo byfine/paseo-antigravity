@@ -4,6 +4,7 @@ import type {
 } from "@getpaseo/plugin/server/acp";
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import { boardDetail, BOARD_FAILURE, isBoardTool } from "./board-tools";
 import { definitionIdentity, publicDefinition } from "./subagent-definitions";
 
 // Optional on newer hosts; keep the minimum public SDK importable.
@@ -100,6 +101,14 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
     return mapMcpCall(call, mcp);
   }
   const identity = definitionIdentity(call.name, call.title, call.input);
+  const name = call.name ?? call.title;
+  if (identity !== "mcp" && isBoardTool(name)) {
+    // Neither SDK may fall back to a raw error, title or content block.
+    const failed = call.status === "failed";
+    return { id: call.id, name, title: name, status: call.status, input: null,
+      output: failed ? BOARD_FAILURE : null, locations: [],
+      detail: boardDetail(name, call.input, call.output, failed) };
+  }
   if (identity === "definition") {
     // Defense in depth for snapshots provided without our transport. Do not
     // spread an untrusted snapshot: errors and content can echo the prompt.

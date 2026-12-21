@@ -1,5 +1,17 @@
 # Better Paseo Antigravity validation
 
+## 0.15.0 release: native wire steer, opt-in local subsessions and Swarm Board (#23, #24, #25, #26)
+
+- Both SDK suites (`0.17.3` and `0.22.0`) use mock ACP processes and temporary local files. The wire-steer tests cover negotiated capabilities, single-prompt ownership, ordered handoff, timeouts, Stop, SDK fallback and bounded tracking of unanswered steer RPCs after abnormal predecessor termination. Only live `swarm(action:add)` and `swarm_wait` establish board-related background guards. Parent and child cards, sparse updates and native board approval inputs redact board content independently of monitoring.
+- `local-activity` defaults off. Its only file access is read-only observation of plugin-owned local sessions and their children (`transcript.jsonl` and `.system_generated/swarm/`). Tests cover merged session environments, early replay correlation, final `sub_agent` cards with `detail.childSessionId`, child-before-parent close, worker removal, out-of-session URIs, symlinks, non-regular files, oversized JSONL across polls, hot cancellation and silent EOF baseline retries after transient member or worker read failures. No private session database, credential access or subagent rerouting is required.
+- Subscription tests cover provider and directory isolation, wrapped/remote exclusions, rapid disable/re-enable during refresh or reads, registry replacement or removal during resolution, retry after push failure, transient read errors, oversized lines, byte/post truncation and unchanged-board caching. The React harness checks Swarm Board and composer pill isolation across hosts, workspaces and agents, disconnection, and preview-only navigation without a panel API.
+- Automated checks passed on macOS, Ubuntu and Windows GitHub Actions (Node 24, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `git diff --check`; CI runs `50799757620` and `50799757610`). macOS local runs skipped 10 Windows-only tests. These are not live-account or interactive desktop/mobile UI validation.
+
+| SDK | Passed | Failed | Lines | Branches | Functions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.17.3 | 1045 | 0 | 98.91% | 93.98% | 96.07% |
+| 0.22.0 | 1087 | 0 | 98.95% | 94.04% | 96.31% |
+
 ## 0.14.0 release: Paseo 0.22.0 ACP parity, blocked-turn diagnostics (#22), and native todo / subagent cards
 
 - Fixes [#22](https://github.com/robbin/paseo-antigravity/issues/22):
@@ -14,7 +26,7 @@
   - `server/vendor.ts` enables `loadReplayEndsAtResponse: () => true` alongside `loadReplayQuietPeriodMs: 0` and `LoadBoundary` so live updates stay ordered after `session.opened` even when initial mode configuration is slow.
 - `tests/sdk-current` upgraded to `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.0` (with `/server/usage` redirected in `tests/sdk-current/register.ts`), adding regressions for one-shot `schedule()` timers (locking [#21](https://github.com/robbin/paseo-antigravity/issues/21) until upstream SDK support lands) and ACP text attachments.
 - macOS release checks (2026-12-19): `pnpm typecheck` and `git diff --check` passed. `pnpm test` (SDK `0.17.3`): 934 passed, 10 Windows-only skipped, 0 failed. `pnpm test:questions`: 33 passed, 0 failed. `pnpm test:current` (SDK `0.22.0`): 976 passed, 10 Windows-only skipped, 0 failed.
-- Scope limits: no interactive desktop/mobile UI testing, live `agy` load testing, or Windows CI run during local release preparation; full Antigravity `transcript.jsonl` subsession tailing (`getpaseo/paseo#11990`) remains deferred pending a dedicated opt-in design respecting the plugin's privacy boundary.
+- Scope limits: no interactive desktop/mobile UI testing, live `agy` load testing, or Windows CI run during local release preparation; transcript tailing was deferred in that release and is now covered by the opt-in integration above.
 
 ## 0.13.1 release: schema-guided JSON container argument coercion in Paseo MCP lazy proxy
 
@@ -483,7 +495,7 @@ Environment: macOS, Paseo 0.17.3, official `agy` 1.5.15. This is a targeted foll
 
 ## Limits
 
-These checks validate the listed scenarios, not indefinite stability. Late-history protection follows the SDK's first-new-prompt boundary. Native SQLite/inbox/transcript inspection, hidden upstream-error classification, orphan-subagent detection, Windows support and Paseo 0.18 compatibility remain out of scope. Long tools that never report completion can still require manual Stop. Real long-running subagent stress testing and mobile visual testing were not performed.
+These checks validate the listed scenarios, not indefinite stability. Late-history protection follows the SDK's first-new-prompt boundary. Native SQLite/inbox inspection, transcript access outside the opt-in monitor, hidden upstream-error classification, orphan-subagent detection, Windows support and Paseo 0.18 compatibility remain out of scope. Long tools that never report completion can still require manual Stop. Real long-running subagent stress testing and mobile visual testing were not performed.
 
 During the earlier 0.2.1 installed test, one post-reload request exceeded 90 seconds without a reply; Stop, a subsequent new turn and a later reload succeeded. Its root cause remains unknown. The successful 0.2.2 checks do not retroactively diagnose that incident.
 
@@ -522,7 +534,7 @@ Environment: macOS, Paseo 0.17.3, official `agy` 1.5.15.
 ## Known Boundaries
 
 - Addresses known provider defects rather than guaranteeing immunity from upstream network, quota, or long-task failures. Normal long tools and pending approvals are not killed for silence; a tool that permanently fails to report a terminal state still requires manual stop.
-- Does not read native session SQLite files, inboxes, or transcripts.
+- Does not read native session SQLite files or inboxes. The later opt-in transcript exception is documented above.
 - Does not create an OAuth page, copy credentials, modify `GEMINI_HOME`, `SSH_*`, or `BROWSER`, or alter built-in providers or native session data.
 - `Full access` remains opt-in; migration from built-in provider sessions, Windows support, and Paseo 0.18 compatibility are out of scope (`>=0.17.3 <0.18.0`).
 - No-progress notices remain timeline history items in Paseo 0.17.3; mobile visual testing and heavy real-world long subagent stress tests were not performed.

@@ -14,11 +14,13 @@ import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
 import type { SettingsDefinition } from "@getpaseo/plugin";
 import contribute from "../index.server.ts";
 import {
+  LOCAL_ACTIVITY_DEFAULTS,
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
   USAGE_QUOTA_DEFAULTS,
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
+import { swarmWatch } from "../shared/swarm.ts";
 
 test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "antigravity-home-"));
@@ -37,6 +39,7 @@ test("registers configured providers with shared settings and owner-scoped usage
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
+  const handledContracts: unknown[] = [];
   let unsubscribed = 0;
   let emitUsageState:
     | ((state: PluginSettingsState<typeof usageQuotaSettingsSchema>) => void)
@@ -51,7 +54,9 @@ test("registers configured providers with shared settings and owner-scoped usage
             ? { ...USAGE_QUOTA_DEFAULTS }
             : definition.id === "mcp-lazy-proxy"
               ? { ...MCP_LAZY_PROXY_DEFAULTS }
-              : { ...STALL_RECOVERY_DEFAULTS };
+              : definition.id === "local-activity"
+                ? { ...LOCAL_ACTIVITY_DEFAULTS }
+                : { ...STALL_RECOVERY_DEFAULTS };
         return {
           read: async () => ({
             status: "ready" as const,
@@ -74,13 +79,18 @@ test("registers configured providers with shared settings and owner-scoped usage
       registerUsageSource(registration: UsageSourceRegistration) {
         usageSources.push(registration);
       },
+      handle(contract: unknown, handler: unknown) {
+        assert.equal(typeof handler, "function");
+        handledContracts.push(contract);
+      },
     },
     {
       get(target, key) {
         assert.ok(
           key === "registerProvider" ||
             key === "registerSettings" ||
-            key === "registerUsageSource",
+            key === "registerUsageSource" ||
+            key === "handle",
           `unexpected plugin contribution: ${String(key)}`,
         );
         return Reflect.get(target, key);
@@ -95,8 +105,10 @@ test("registers configured providers with shared settings and owner-scoped usage
       { id: "stall-recovery", scope: "host", version: 1 },
       { id: "usage-quota", scope: "host", version: 1 },
       { id: "mcp-lazy-proxy", scope: "host", version: 1 },
+      { id: "local-activity", scope: "host", version: 1 },
     ],
   );
+  assert.deepEqual(handledContracts, [swarmWatch]);
 
   assert.equal(providers.length, 1 + ids.length);
   const registration = providers[0]!;
@@ -173,7 +185,7 @@ test("registers configured providers with shared settings and owner-scoped usage
   assert.equal(typeof cleanup, "function");
   assert.equal(unsubscribed, 0);
   await cleanup();
-  assert.equal(unsubscribed, 3);
+  assert.equal(unsubscribed, 4);
   // Disposed usage source never discovers or fetches.
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
   for (const source of usageSources) {
