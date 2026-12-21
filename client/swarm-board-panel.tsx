@@ -5,77 +5,15 @@ import {
 } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionContract } from "@getpaseo/plugin";
 import { Loading, ScrollView } from "@getpaseo/plugin/client/ui";
-import { type ComponentType, useMemo, useState } from "react";
+import { type ComponentType, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { ZodType, input as ZodInput } from "zod";
+import type { SwarmMemberPhase, SwarmSubagentSummary, SwarmWatchEvent } from "../shared/swarm";
+import { isKilledMember } from "../shared/swarm";
 import { messages } from "./messages";
 
 type PluginTheme = PluginHostProps["theme"];
 type WireInput<Value> = Value extends Uint8Array ? Uint8Array : Value;
-
-export type SwarmMemberPhase = "working" | "waiting" | "stopped" | "killed" | "unknown";
-
-export interface SwarmMember {
-  name: string;
-  conversationId: string;
-  role?: string;
-  model?: string;
-  desiredState?: string;
-  workspaceMode?: string;
-  workspace?: string;
-  phase: SwarmMemberPhase;
-  killed: boolean;
-  lastReadSeq?: number;
-  task?: string;
-}
-
-export interface SwarmBoardPost {
-  seq: number;
-  agent: string;
-  text: string;
-  time: string;
-  kind?: string;
-}
-
-export interface SwarmPlanThread {
-  id: string;
-  title: string;
-  goal: string;
-  tasks: string[];
-}
-
-export interface SwarmPlan {
-  goal: { title: string; line: string };
-  tasks: Record<string, string>;
-  threads: SwarmPlanThread[];
-}
-
-export interface SwarmSubagentSummary {
-  conversationId: string;
-  role?: string;
-  typeName?: string;
-  status: "running" | "idle" | "closed";
-  prompt?: string;
-}
-
-export interface SwarmBoardSnapshot {
-  swarmId?: string;
-  title?: string;
-  backend?: string;
-  createdAt?: string;
-  plan?: SwarmPlan;
-  members: SwarmMember[];
-  board: SwarmBoardPost[];
-  totalBoardCount: number;
-  boardTruncated: boolean;
-  subagents: SwarmSubagentSummary[];
-  updatedAt: string;
-}
-
-export type SwarmWatchEvent =
-  | { status: "disabled" }
-  | { status: "inactive" }
-  | { status: "active"; snapshot: SwarmBoardSnapshot };
 
 export interface SwarmBoardViewProps {
   theme: PluginTheme;
@@ -364,7 +302,7 @@ export function SwarmBoardView({
   }
 
   const activeSnapshot = event.snapshot;
-  const liveMembers = activeSnapshot.members.filter((m) => !m.killed);
+  const liveMembers = activeSnapshot.members.filter((m) => !isKilledMember(m));
   const workingMembers = liveMembers.filter((m) => m.phase === "working").length;
   const runningSubagents = activeSnapshot.subagents.filter((s) => s.status === "running").length;
   const pad = layout.compact ? 12 : 14;
@@ -544,7 +482,7 @@ export function SwarmBoardView({
               return (
                 <View
                   key={`${member.name}:${member.conversationId}`}
-                  style={{ ...itemStyle, opacity: member.killed ? 0.65 : 1 }}
+                  style={{ ...itemStyle, opacity: isKilledMember(member) ? 0.65 : 1 }}
                 >
                   <View
                     style={{
@@ -728,7 +666,6 @@ export function SwarmBoardView({
           >
             {t("swarmBoardTruncated", {
               shown: activeSnapshot.board.length,
-              total: activeSnapshot.totalBoardCount,
             })}
           </Text>
         ) : null}
@@ -818,8 +755,7 @@ export function createSwarmBoardPanel<
   function SwarmBoardPanelSubscribed(
     props: Omit<SwarmPanelComponentProps, "agentId" | "params"> & { agentId: string },
   ) {
-    const key = `${props.workspaceId}:${props.agentId}`;
-    const [state, setState] = useState<{ key: string; event: SwarmWatchEvent } | null>(null);
+    const [state, setState] = useState<SwarmWatchEvent | null>(null);
 
     const input = useMemo(
       () => mapInput({ workspaceId: props.workspaceId, agentId: props.agentId }),
@@ -827,10 +763,13 @@ export function createSwarmBoardPanel<
     );
 
     const subscription = useSubscription(options.contract, input, (nextEvent) => {
-      setState({ key, event: nextEvent as SwarmWatchEvent });
+      setState(nextEvent as SwarmWatchEvent);
     });
 
-    const event = state && state.key === key ? state.event : null;
+    useEffect(() => {
+      if (subscription.status === "closed") setState(null);
+    }, [subscription.status]);
+    const event = subscription.status === "closed" ? { status: "inactive" as const } : state;
     const errorMessage = subscription.status === "error" ? subscription.error.message : null;
     const loading = subscription.status === "connecting" && !event;
 
@@ -859,6 +798,7 @@ export function createSwarmBoardPanel<
 
     return (
       <SwarmBoardPanelSubscribed
+        key={`${props.host?.id ?? ""}:${props.workspaceId}:${agentId}`}
         theme={props.theme}
         host={props.host}
         layout={props.layout}

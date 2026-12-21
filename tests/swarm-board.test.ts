@@ -345,6 +345,113 @@ test("readSwarmBoardState tolerates malformed files and tracks subagents without
   assert.deepEqual(edgeSnap.subagents, [{ conversationId: "live-sub", role: "Live", status: "running" }]);
 });
 
+test("board drops multi-chunk oversized lines and tails, flags byte truncation and caches by stat", async () => {
+  const file = swarmPath(TMP_ROOT, "large", "board.jsonl");
+  const post = (seq: number) => JSON.stringify({ seq, time: "t", text: "text", agent: "a" });
+  const oversized = " ".repeat(8 * 1024 * 1024 + 256 * 1024);
+  const options = { cache: {}, strict: true };
+  const read = () => readSwarmBoardState(TMP_ROOT, "large", options);
+  for (const data of [oversized + post(1) + "\n" + post(2), post(2) + "\n" + oversized + post(1)]) {
+    await writeFileEnsured(file, data);
+    const result = await read();
+    assert.deepEqual(result?.board.map(p => p.seq), [2]);
+    assert.equal(result?.boardTruncated, false);
+    assert.equal((await read())?.board, result?.board);
+  }
+  await writeFileEnsured(file, oversized + oversized + post(1) + "\n" + post(3));
+  const result = await read();
+  assert.deepEqual(result?.board.map(p => p.seq), [3]);
+  assert.equal(result?.boardTruncated, true);
+  await rm(file);
+  assert.equal(await read(), null);
+});
+
+const providerId = "better-paseo-antigravity";
+const snapshot = {
+  members: [], board: [], subagents: [], totalBoardCount: 0, boardTruncated: false, updatedAt: "now",
+};
+
+for (const stage of ["refresh", "readState"]) {
+  test(`switching off during ${stage} publishes disabled without further activity`, async () => {
+    const registry = new SessionRegistry();
+    registry.register("live", { providerId, nativeSessionId: "n", cwd: "/", appDataDir: "/dir" });
+    let enabled = true;
+    let reads = 0;
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    const handler = createSwarmWatchHandler({
+      registry, isEnabled: () => enabled, pollIntervalMs: 10,
+      readState: async () => {
+        reads++;
+        enabled = false;
+        return snapshot;
+      },
+    });
+    const running = handler({ agentId: "a" }, fakeContext(async () => {
+      if (stage === "refresh") enabled = false;
+      return { provider: providerId, runtimeInfo: { sessionId: "live" } };
+    }, events, controller.signal));
+    await waitFor(() => events.length > 0);
+    controller.abort();
+    await running;
+    assert.deepEqual(events, [{ status: "disabled" }]);
+    assert.equal(reads, stage === "refresh" ? 0 : 1);
+  });
+}
+
+test("mismatched provider and unobservable sessions cannot fall back to local persistence", async () => {
+  const registry = new SessionRegistry();
+  registry.setDefaultAppDataDir(providerId, "/default");
+  registry.register("wrong", { providerId: providerId + "-other", nativeSessionId: "other", appDataDir: "/other", cwd: "/" });
+  for (const id of ["wrapped", "remote"]) {
+    registry.register(id, { providerId, observable: false, nativeSessionId: id, cwd: "/" });
+  }
+  for (const id of ["wrong", "wrapped", "remote", "closed"]) {
+    if (id === "closed") registry.unregister("wrapped");
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    let reads = 0;
+    const run = createSwarmWatchHandler({
+      registry, isEnabled: () => true, readState: async () => { reads++; return null; },
+    })({ agentId: "a" }, fakeContext(async () => ({
+      provider: providerId, runtimeInfo: { sessionId: id },
+      persistence: { metadata: { pluginProviderPersistence: { data: { sessionId: id === "closed" ? "wrapped" : "local" } } } },
+    }), events, controller.signal));
+    await waitFor(() => events.length > 0);
+    controller.abort();
+    await run;
+    assert.equal(reads, 0);
+    assert.deepEqual(events, [{ status: "inactive" }]);
+  }
+});
+
+test("failed push retries, transient reads preserve active until confirmed missing", async () => {
+  const registry = new SessionRegistry();
+  registry.register("live", { providerId, nativeSessionId: "n", cwd: "/", appDataDir: "/dir" });
+  const controller = new AbortController();
+  const events: SwarmWatchEvent[] = [];
+  const context = fakeContext(async () => ({ provider: providerId, runtimeInfo: { sessionId: "live" } }), events, controller.signal);
+  let pushes = 0;
+  let reads = 0;
+  const handler = createSwarmWatchHandler({
+    registry, isEnabled: () => true, pollIntervalMs: 10,
+    readState: async () => {
+      reads++;
+      if (reads === 3) throw new Error("temporary read failure");
+      return reads >= 5 ? null : snapshot;
+    },
+  });
+  const running = handler({ agentId: "a" }, { ...context, push: async event => {
+    if (++pushes === 1) throw new Error("retry");
+    events.push(event);
+  } });
+  await waitFor(() => reads >= 5);
+  controller.abort();
+  await running;
+  assert.deepEqual(events.map(e => e.status), ["active", "inactive"]);
+  assert.equal(pushes, 3);
+});
+
 test("SessionRegistry CRUD and provider/persistence helpers", () => {
   const registry = new SessionRegistry();
   registry.register("s1", {
@@ -527,7 +634,7 @@ test("createSwarmWatchHandler handles disabled, foreign provider, missing agent,
     await done;
   }
 
-  // 5) Default appDataDir fallback via process env when provider has no registered default + unknown runtime sessionId
+  // 5) Never guess the account directory for an unregistered custom provider.
   {
     const controller = new AbortController();
     const events: SwarmWatchEvent[] = [];
@@ -553,10 +660,10 @@ test("createSwarmWatchHandler handles disabled, foreign provider, missing agent,
         controller.signal,
       ),
     );
-    await waitFor(() => seen.length >= 1);
+    await waitFor(() => events.length >= 1);
     controller.abort();
     await done;
-    assert.equal(seen[0]?.nativeSessionId, "nat-env");
+    assert.deepEqual(seen, []);
     assert.equal(events[0]?.status, "inactive");
   }
 

@@ -24,6 +24,7 @@ interface ClientHarness {
   subscriptionInputs?: unknown[];
   subscriptionCalls?: unknown[];
   subscriptionEvent?: unknown;
+  subscriptionClosed?: boolean;
   lastSubscriptionOnEvent?: (event: unknown) => void;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
@@ -162,6 +163,7 @@ registerHooks({
           const deliveredSubscriptions = new WeakSet();
           export function useSubscription(_contract, input, onEvent) {
             const harness = globalThis.__paseoClientTestHarness;
+            if (harness?.subscriptionClosed) return { status: "closed" };
             const key = JSON.stringify(input);
             if (!harness?.__seenSubKeys) harness && (harness.__seenSubKeys = new Set());
             if (harness?.subscriptionCalls) {
@@ -290,7 +292,7 @@ function createRenderer() {
     }
     if (typeof el.type === "function") {
       const fn = el.type as (props: Record<string, unknown>) => ReactNode;
-      const key = `${path}:${fn.name || "anon"}`;
+      const key = `${path}:${fn.name || "anon"}:${el.key ?? ""}`;
       let inst = instances.get(key);
       if (!inst) {
         inst = { hooks: [], pendingEffects: [] };
@@ -1273,7 +1275,7 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   assert.ok(fullBoardText.includes("Ship UI"));
   assert.ok(fullBoardText.includes("Settings section"));
   assert.ok(fullBoardText.includes("explorer"));
-  assert.ok(fullBoardText.includes("Showing latest 2 of 10 posts."));
+  assert.ok(fullBoardText.includes("Showing the latest 2 posts. Earlier posts may be omitted."));
   assert.ok(fullBoardText.indexOf("Second update") < fullBoardText.indexOf("First update"));
 
   // Toggle sort order to oldest first and filter by agent "ui"
@@ -1528,6 +1530,52 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
     },
   ]);
   assert.equal(popoverClosed, 1);
+
+  // Reusing one tree must isolate late callbacks even for identical wire inputs.
+  for (const Component of [Panel, PillItem]) {
+    const renderer = createRenderer();
+    const harness = g.__paseoClientTestHarness;
+    harness.subscriptionEvent = undefined;
+    const render = (host: string, workspaceId: string, agentId: string) =>
+      renderer.render(React.createElement(Component, {
+        ...surfaceProps, host: { id: host, label: host }, workspaceId, agentId, openPopover: () => {},
+      }));
+    const active = (tree: VNode[]) => Component === Panel
+      ? textContent(tree).includes(activeEvent.snapshot.title)
+      : findAll(tree, n => n.type === "ComposerPill").length > 0;
+    let late: ClientHarness["lastSubscriptionOnEvent"];
+    for (const [host, workspace, agent] of [
+      ["local", "ws", "a"], ["remote", "ws", "a"], ["remote", "other", "a"], ["remote", "other", "b"],
+    ] as const) {
+      assert.equal(active(render(host, workspace, agent)), false);
+      late?.(activeEvent);
+      assert.equal(active(render(host, workspace, agent)), false);
+      late = harness.lastSubscriptionOnEvent!;
+      late(activeEvent);
+      assert.equal(active(render(host, workspace, agent)), true);
+    }
+    harness.subscriptionClosed = true;
+    assert.equal(active(render("remote", "other", "b")), false);
+    harness.subscriptionClosed = false;
+  }
+
+  const PreviewOnly = createSwarmPillItem({ contract: swarmWatch, panelId: "swarm-board" });
+  const preview = createRenderer();
+  const previewElement = React.createElement(PreviewOnly, {
+    ...surfaceProps, agentId: "preview", workspaceId: "ws", openScreen: () => assert.fail("no screen"),
+  });
+  preview.render(previewElement);
+  const publish = g.__paseoClientTestHarness.lastSubscriptionOnEvent!;
+  publish({ ...activeEvent, snapshot: { ...activeEvent.snapshot,
+    members: [{ ...activeEvent.snapshot.members[0], phase: "killed", killed: false }],
+  } });
+  assert.equal(preview.render(previewElement).length, 0);
+  publish(activeEvent);
+  const trigger = findAll(preview.render(previewElement), n => n.type === "Pressable")[0]!;
+  (trigger.props.onPress as () => void)();
+  const previewText = textContent(preview.render(previewElement));
+  assert.ok(previewText.includes("Wired"));
+  assert.ok(!previewText.includes("Open Swarm Board"));
 
   // Foreign providers skip mounting/subscribing when useAgentHook reports another provider.
   for (const foreignProvider of [

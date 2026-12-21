@@ -287,7 +287,8 @@ export class JsonlFileReader {
     }
   }
 
-  async readNewLines(): Promise<string[]> {
+  async readNewLines(signal?: AbortSignal): Promise<string[]> {
+    if (signal?.aborted) return [];
     let handle;
     try {
       handle = await open(this.filePath, "r");
@@ -296,6 +297,7 @@ export class JsonlFileReader {
     }
     const lines: string[] = [];
     try {
+      if (signal?.aborted) return [];
       const info = await handle.stat();
       if (info.size < this.offset) {
         this.offset = 0;
@@ -304,7 +306,7 @@ export class JsonlFileReader {
       const limit = info.size;
       if (limit <= this.offset) return lines;
 
-      while (this.offset < limit) {
+      while (!signal?.aborted && this.offset < limit) {
         const chunkSize = Math.min(READ_CHUNK_BYTES, limit - this.offset);
         const buffer = Buffer.allocUnsafe(chunkSize);
         const { bytesRead } = await handle.read(buffer, 0, chunkSize, this.offset);

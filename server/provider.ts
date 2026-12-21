@@ -2,13 +2,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
-import { runAcpProvider } from "@getpaseo/plugin/server/acp";
+import { type AcpToolCallSnapshot, runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { ProviderInputSchema } from "@getpaseo/plugin/server/provider";
 import type {
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
   ProviderRegistration,
+  ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
 import { toWireSteerBlocks } from "./wire-steer";
 import {
@@ -33,6 +34,7 @@ import {
   type StallRecoverySettingsHandle,
 } from "./settings-store";
 import { createMcpProxy, MetaToolCollision, paseoUpstream, type McpProxy } from "./mcp-proxy";
+import { definitionIdentity } from "./subagent-definitions";
 import { ambiguousServer } from "./mcp-tools";
 import type { SessionRegistry } from "./session-registry";
 import { isSafeSessionId, resolveAntigravityAppDataDir } from "./subagent-transcript";
@@ -54,6 +56,8 @@ interface RequestState {
   proxy?: McpProxy;
   proxyOwned?: boolean;
   history?: "replay" | "skip";
+  env?: Context["env"];
+  replayCalls?: Map<string, AcpToolCallSnapshot>;
   wrap?: readonly [string, ...string[]];
 }
 interface SessionActivityState {
@@ -61,6 +65,7 @@ interface SessionActivityState {
   closed: boolean;
   observer?: ActivityObserver;
   buffered: ActivityObserverEvent[];
+  linkedCalls: Map<string, ProviderToolCallDetail>;
 }
 /** How a session's proxy start ended: the proxy, or why the session opens without one. */
 interface ProxyStart {
@@ -229,7 +234,7 @@ export function provider(
       const localActivityStore = testOptions.localActivityStore;
       const sessionRegistry = testOptions.sessionRegistry;
       const defaultAppDataDir = resolveAntigravityAppDataDir(launch);
-      if (defaultAppDataDir) sessionRegistry?.setDefaultAppDataDir(id, defaultAppDataDir);
+      sessionRegistry?.setDefaultAppDataDir(id, defaultAppDataDir);
       const waitStoreReady = async (target: { ready(): Promise<unknown> } | undefined) => {
         if (!target) return;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -244,19 +249,18 @@ export function provider(
       };
       // Stores read their defaults until loaded, so a slow or stuck first read only delays
       // startup briefly; it must not hold up the provider.
-      await waitStoreReady(mcpProxyStore);
-      await waitStoreReady(localActivityStore);
+      await Promise.all([waitStoreReady(mcpProxyStore), waitStoreReady(localActivityStore)]);
       const activities = new Map<string, SessionActivityState>();
       const pendingReady = new Set<string>();
       const stopSessionActivity = (sessionId: string) => {
-        pendingReady.delete(sessionId);
-        sessionRegistry?.unregister(sessionId);
         const activity = activities.get(sessionId);
         if (!activity) return;
+        // onClose synchronously cancels reads and forwards child terminal events.
+        void activity.observer?.onClose();
+        sessionRegistry?.unregister(sessionId, id);
         activities.delete(sessionId);
         activity.closed = true;
         activity.buffered.length = 0;
-        void activity.observer?.onClose();
       };
       // While a session's open waits for its proxy to listen, later requests for that
       // session wait too, so they reach the SDK in the order they were sent.
@@ -331,6 +335,13 @@ export function provider(
         recovery.onConfigChange();
       });
       const offLocalActivity = localActivityStore?.onChange((values) => {
+        if (!values.enabled) {
+          for (const request of requests.values()) {
+            if (!request.open) continue;
+            request.history = "skip";
+            delete request.replayCalls;
+          }
+        }
         for (const activity of activities.values()) {
           activity.observer?.setEnabled(values.enabled);
         }
@@ -389,11 +400,21 @@ export function provider(
       const transformer: typeof vendor = {
         ...vendor,
         toolCall(call, context) {
-          const mapped = vendor.toolCall ? vendor.toolCall(call, context) : call;
+          // Some agy history frames identify native calls by title alone.
+          const named = !call.name && call.title === "invoke_subagent" &&
+            !("mcp" in call && call.mcp) && !definitionIdentity(call.name, call.title, call.input)
+            ? { ...call, name: call.title } : call;
+          const mapped = vendor.toolCall ? vendor.toolCall(named, context) : named;
           const origin = scope.getStore()?.transport;
           const current = transports.get(context.sessionId);
           if (!origin || origin === current) {
-            activities.get(context.sessionId)?.observer?.onToolCall(mapped);
+            const activity = activities.get(context.sessionId);
+            if (activity) activity.observer?.onToolCall(mapped);
+            else if (mapped.name === "invoke_subagent" && localActivityStore?.get().enabled) {
+              // session/load can deliver history before the SDK opens its parent.
+              const open = scope.getStore()?.request;
+              if (open?.sessionId === context.sessionId) open.replayCalls?.set(mapped.id, mapped);
+            }
           }
           return mapped;
         },
@@ -553,6 +574,7 @@ export function provider(
           forgetReplacement(e.sessionId, e.clientMessageId);
         if (e.type === "session.closed" || e.type === "session.runtime_failed") {
           stopSessionActivity(e.sessionId);
+          pendingReady.delete(e.sessionId);
           sessionCapabilities.delete(e.sessionId);
           replacements.delete(e.sessionId);
         }
@@ -598,6 +620,7 @@ export function provider(
         if (e.type === "session.opened" && e.restoration === "core" && !e.parentSessionId) {
           const history = openRequest?.history ?? "skip";
           const wrap = openRequest?.wrap;
+          const sessionLaunch = { ...launch, env: { ...launch.env, ...openRequest?.env } };
           const transport = transports.get(e.sessionId);
           const persistenceData = e.persistence?.data;
           const persistedId =
@@ -613,20 +636,14 @@ export function provider(
             parentOpened: false,
             closed: false,
             buffered: [],
+            linkedCalls: new Map(),
           };
           activities.set(e.sessionId, activity);
           openedActivity = { sessionId: e.sessionId, activity };
-          if (nativeSessionId && isSafeSessionId(nativeSessionId) && (!wrap || wrap.length === 0)) {
-            const appDataDir = resolveAntigravityAppDataDir(launch);
-            if (appDataDir) {
-              sessionRegistry?.register(e.sessionId, {
-                nativeSessionId,
-                appDataDir,
-                cwd: e.cwd,
-                providerId: id,
-              });
-            }
-          }
+          const appDataDir = wrap?.length ? null : resolveAntigravityAppDataDir(sessionLaunch);
+          sessionRegistry?.register(e.sessionId, appDataDir && nativeSessionId && isSafeSessionId(nativeSessionId)
+            ? { nativeSessionId, appDataDir, cwd: e.cwd, providerId: id }
+            : { observable: false, nativeSessionId, cwd: e.cwd, providerId: id });
           if (subsessionEnabled && nativeSessionId) {
             const sessionId = e.sessionId;
             activity.observer = createAntigravityActivityObserver(
@@ -634,11 +651,15 @@ export function provider(
                 sessionId,
                 nativeSessionId,
                 cwd: e.cwd,
-                launch,
+                launch: sessionLaunch,
                 wrap,
                 history,
                 emit(obsEvent) {
                   if (closed || activities.get(sessionId) !== activity || activity.closed) return;
+                  if (obsEvent.type === "timeline.item" && obsEvent.sessionId === sessionId &&
+                      obsEvent.item.type === "tool_call" && obsEvent.item.detail.type === "sub_agent") {
+                    activity.linkedCalls.set(obsEvent.item.callId, obsEvent.item.detail);
+                  }
                   if (!activity.parentOpened) {
                     activity.buffered.push(obsEvent);
                     return;
@@ -650,7 +671,9 @@ export function provider(
                 enabled: () => (localActivityStore ? localActivityStore.get().enabled : false),
               },
             );
+            openRequest?.replayCalls?.forEach((call) => activity.observer?.onToolCall(call));
           }
+          if (openRequest) delete openRequest.replayCalls;
         }
         if (e.type === "session.turn") {
           const watch = transports.get(e.sessionId)?.watch;
@@ -695,6 +718,13 @@ export function provider(
           if (native && watch) {
             if (e.item.status !== "canceled") watch.toolPublished(native, e.item.callId);
             if (["completed", "failed", "canceled"].includes(e.item.status)) watch.finishTool(native, e.item.callId);
+          }
+          // Both SDKs publish the ordinary card *after* the transformer.
+          // Keep their status/error and watch accounting, but never lose a link.
+          const linked = !origin || origin === transport
+            ? activities.get(e.sessionId)?.linkedCalls.get(e.item.callId) : undefined;
+          if (linked && e.item.name === "invoke_subagent" && e.item.detail.type === "plain_text") {
+            e = { ...e, item: { ...e.item, detail: linked } };
           }
         }
         if (!recovery.event(e, wireStopReason)) emit(e);
@@ -829,7 +859,10 @@ export function provider(
             ...(input.type === "session.open"
               ? {
                   open: target ? "proxied" as const : "plain" as const,
-                  history: input.history,
+                  history: localActivityStore?.get().enabled ? input.history : "skip" as const,
+                  env: input.config.env,
+                  replayCalls: subsessionEnabled && input.history === "replay" && localActivityStore?.get().enabled
+                    ? new Map<string, AcpToolCallSnapshot>() : undefined,
                   wrap: (input.config as { wrap?: readonly [string, ...string[]] }).wrap,
                 }
               : {}),
@@ -933,8 +966,8 @@ export function provider(
         },
         close() {
           return (connectionClosing ??= (async () => {
-            closed = true;
             for (const sessionId of [...activities.keys()]) stopSessionActivity(sessionId);
+            closed = true;
             pendingReady.clear();
             cleanupSettings();
             recovery.close();

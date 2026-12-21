@@ -5,6 +5,7 @@ import { createSwarmBoardPanel } from "./client/swarm-board-panel";
 import { createSwarmPillItem } from "./client/swarm-pill";
 import { swarmWatch } from "./shared/swarm";
 
+const swarmPanelId = "swarm-board";
 const SwarmBoardPanelContent = createSwarmBoardPanel({
   contract: swarmWatch,
   mapInput: ({ agentId }) => ({ agentId: agentId ?? "" }),
@@ -16,7 +17,7 @@ function SwarmBoardPanel(props: PluginAgentPanelProps) {
 
 const SwarmPillItem = createSwarmPillItem({
   contract: swarmWatch,
-  panelId: "swarm-board",
+  panelId: swarmPanelId,
   mapInput: ({ agentId }) => ({ agentId: agentId ?? "" }),
 });
 
@@ -40,7 +41,7 @@ export default function contribute(client: PluginClientContext) {
   );
   cleanups.push(
     client.addAgentPanel({
-      id: "swarm-board",
+      id: swarmPanelId,
       title: messages.message("swarmPanelTitle"),
       icon: "Network",
       locations: ["workspace", "explorer"],

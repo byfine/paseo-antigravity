@@ -19,6 +19,10 @@ export const SwarmMemberSchema = z.object({
 });
 export type SwarmMember = z.infer<typeof SwarmMemberSchema>;
 
+export function isKilledMember(member: SwarmMember): boolean {
+  return member.killed || member.phase === "killed" || member.desiredState?.trim().toLowerCase() === "killed";
+}
+
 export const SwarmBoardPostSchema = z.object({
   seq: z.number().int().nonnegative(),
   agent: z.string(),

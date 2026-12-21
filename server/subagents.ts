@@ -240,7 +240,10 @@ function swarmWorkerTitle(name: string, role?: string): string {
   return role && role !== name ? `${name} (${role})` : name;
 }
 
-class AntigravityActivityObserver implements ActivityObserver {
+// One generation owns all readers and queued work for one enabled period.
+// A later enable can never revive a retired generation.
+class ActivityGeneration {
+  private readonly controller = new AbortController();
   private readonly rootOwner: TranscriptOwnerState;
   private readonly children = new Map<string, ChildState>();
   private readonly childrenByParent = new Map<string, ChildState[]>();
@@ -248,7 +251,6 @@ class AntigravityActivityObserver implements ActivityObserver {
   private readonly handledTerminalCalls = new Set<string>();
   private readonly swarmKilledIds = new Set<string>();
   private readonly pollIntervalMs: number;
-  private manualEnabled: boolean | null = null;
   private baselineSeeded: boolean;
   private baselinePromise: Promise<void> | null = null;
   private inReplay: boolean;
@@ -282,7 +284,7 @@ class AntigravityActivityObserver implements ActivityObserver {
   }
 
   private isEnabled(): boolean {
-    return this.manualEnabled !== null ? this.manualEnabled : this.options.enabled();
+    return !this.controller.signal.aborted && this.options.enabled();
   }
 
   private isActive(): boolean {
@@ -295,26 +297,10 @@ class AntigravityActivityObserver implements ActivityObserver {
       this.baselinePromise = this.enqueue(async () => {
         if (this.baselineSeeded || !this.isEnabled()) return;
         await this.seedBaseline();
-        this.baselineSeeded = true;
+        if (this.isActive()) this.baselineSeeded = true;
       }).catch(() => undefined);
     }
     return this.baselinePromise;
-  }
-
-  setEnabled(enabled: boolean): void {
-    if (this.closed) return;
-    this.manualEnabled = enabled === this.options.enabled() ? null : enabled;
-    if (!this.isEnabled()) {
-      this.stopPollingTimer();
-      return;
-    }
-    if (!this.inReplay) {
-      if (!this.baselineSeeded) {
-        this.ensureBaselineQueued();
-      }
-      this.schedulePoll();
-      this.syncPollingTimer();
-    }
   }
 
   onToolCall(toolCall: AcpToolCallSnapshot): void {
@@ -377,9 +363,12 @@ class AntigravityActivityObserver implements ActivityObserver {
   async onClose(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.controller.abort();
     this.stopPollingTimer();
-    await this.lane;
+    // The provider forwards session.closed synchronously. Finish child
+    // events now; the canceled lane can only release its file handles.
     this.closeChildren(this.rootOwner.id, { allowClosed: true });
+    await this.lane;
   }
 
   // --- ACP invocation correlation ---
@@ -618,9 +607,12 @@ class AntigravityActivityObserver implements ActivityObserver {
     const queue: TranscriptOwnerState[] = [this.rootOwner];
     const visited = new Set<string>([this.rootOwner.id]);
     for (let index = 0; index < queue.length; index += 1) {
+      if (!this.isActive()) return;
       const owner = queue[index]!;
-      const lines = await owner.reader.readNewLines();
+      const lines = await owner.reader.readNewLines(this.controller.signal);
+      if (!this.isActive()) return;
       for (const line of lines) {
+        if (!this.isActive()) return;
         const step = parseRawStep(line);
         if (!step) continue;
         await this.processStep(owner, step, { emit: false });
@@ -631,18 +623,34 @@ class AntigravityActivityObserver implements ActivityObserver {
         queue.push(child);
       }
     }
+    if (!this.isActive()) return;
     await this.syncSwarmMembers({ emit: false });
-    await Promise.all([...this.children.values()].map((child) => child.reader.seekToEnd()));
+    for (const child of this.children.values()) {
+      if (!this.isActive()) return;
+      await child.reader.seekToEnd();
+    }
   }
 
   private async syncSwarmMembers(options: { emit: boolean }): Promise<boolean> {
-    if (this.closed || (options.emit && !this.isEnabled())) return false;
-    const state = await readSwarmMembersAndPlan(this.appDataDir, this.context.nativeSessionId);
-    if (!state || state.members.length === 0) return false;
+    if (!this.isActive()) return false;
+    const state = await readSwarmMembersAndPlan(
+      this.appDataDir, this.context.nativeSessionId, { signal: this.controller.signal, strict: true },
+    ).catch(() => null);
+    if (!this.isActive() || !state?.membersKnown) return false;
 
     let progressed = false;
+    const live = new Set(state.members.filter((m) => m.phase !== "killed").map((m) => m.conversationId));
+    for (const child of this.children.values()) {
+      if (child.kind !== "swarm" || child.lifecycle.phase === "closed" || live.has(child.id)) continue;
+      if (isOpenChild(child)) await this.drainChildTranscript(child);
+      if (!this.isActive()) return progressed;
+      this.closeChildTree(child.id);
+      this.swarmKilledIds.add(child.id);
+      this.lastSwarmToolAt = null;
+      progressed = true;
+    }
     for (const member of state.members) {
-      if (options.emit && !this.isActive()) return progressed;
+      if (!this.isActive()) return progressed;
       const workerId = member.conversationId;
       if (workerId === this.context.nativeSessionId || this.swarmKilledIds.has(workerId)) continue;
 
@@ -650,7 +658,7 @@ class AntigravityActivityObserver implements ActivityObserver {
       if (child && child.kind !== "swarm") continue;
 
       if (!child) {
-        if (member.killed) {
+        if (member.phase === "killed") {
           this.swarmKilledIds.add(workerId);
           continue;
         }
@@ -689,14 +697,6 @@ class AntigravityActivityObserver implements ActivityObserver {
 
       if (!options.emit) continue;
 
-      if (member.killed) {
-        this.swarmKilledIds.add(workerId);
-        if (isOpenChild(child)) await this.drainChildTranscript(child);
-        this.closeChildTree(workerId);
-        progressed = true;
-        continue;
-      }
-
       if (child.lifecycle.phase === "hidden") {
         if (!this.openChild(child)) continue;
         progressed = true;
@@ -729,6 +729,7 @@ class AntigravityActivityObserver implements ActivityObserver {
     if (!this.isActive()) return;
     if (!this.baselineSeeded) {
       await this.seedBaseline();
+      if (!this.isActive()) return;
       this.baselineSeeded = true;
     }
     await this.syncSwarmMembers({ emit: true });
@@ -753,7 +754,7 @@ class AntigravityActivityObserver implements ActivityObserver {
     for (const owner of owners) {
       if (!this.isActive()) return progressed;
       if (!this.isOpenOwner(owner.id)) continue;
-      const lines = await owner.reader.readNewLines();
+      const lines = await owner.reader.readNewLines(this.controller.signal);
       if (lines.length === 0) continue;
       progressed = true;
       await this.processLines(owner, lines);
@@ -1232,7 +1233,7 @@ class AntigravityActivityObserver implements ActivityObserver {
   private async drainChildLines(child: ChildState, idleTimestamp: number | null): Promise<boolean> {
     if (!isOpenChild(child) || !this.isActive()) return false;
     let crossed = false;
-    let lines = await child.reader.readNewLines();
+    let lines = await child.reader.readNewLines(this.controller.signal);
     while (lines.length > 0 && this.isActive() && isOpenChild(child)) {
       for (const line of lines) {
         if (!this.isActive() || !isOpenChild(child)) break;
@@ -1250,7 +1251,8 @@ class AntigravityActivityObserver implements ActivityObserver {
         }
         await this.processStep(child, step, { emit: true });
       }
-      lines = await child.reader.readNewLines();
+      if (!this.isActive() || !isOpenChild(child)) break;
+      lines = await child.reader.readNewLines(this.controller.signal);
     }
     return crossed;
   }
@@ -1534,12 +1536,14 @@ class AntigravityActivityObserver implements ActivityObserver {
     const seen = child.emittedItemIds.has(item.id);
     if (!seen && child.emittedItemIds.size >= MAX_CHILD_ITEMS) return false;
     let outgoing = item;
-    if (child.emittedBytes + JSON.stringify(item).length > MAX_CHILD_EMITTED_BYTES) {
+    let bytes = Buffer.byteLength(JSON.stringify(item), "utf8");
+    if (child.emittedBytes + bytes > MAX_CHILD_EMITTED_BYTES) {
       if (item.type !== "tool_call" || !seen || item.status === "running") return false;
       outgoing = omitToolCallPayload(item);
+      bytes = Buffer.byteLength(JSON.stringify(outgoing), "utf8");
     }
     child.emittedItemIds.add(item.id);
-    child.emittedBytes += JSON.stringify(outgoing).length;
+    child.emittedBytes += bytes;
     this.emitEvent(
       {
         type: "timeline.item",
@@ -1562,5 +1566,30 @@ export function createAntigravityActivityObserver(
   if (!isSafeSessionId(context.nativeSessionId)) return undefined;
   const appDataDir = resolveAntigravityAppDataDir(context.launch);
   if (!appDataDir) return undefined;
-  return new AntigravityActivityObserver(context, appDataDir, options);
+  let closed = false;
+  let generation = options.enabled() ? new ActivityGeneration(context, appDataDir, options) : undefined;
+  return {
+    onToolCall: (call) => generation?.onToolCall(call),
+    onTurnEnd: (outcome) => generation?.onTurnEnd(outcome),
+    async onReady() {
+      await generation?.onReady();
+    },
+    async onClose() {
+      closed = true;
+      await generation?.onClose();
+    },
+    setEnabled(enabled) {
+      if (closed) return;
+      if (!enabled) {
+        const previous = generation;
+        generation = undefined;
+        void previous?.onClose();
+      } else if (!generation) {
+        // Rebuild current membership and seek past disabled-period history.
+        const current = options.enabled() ? options : { ...options, enabled: () => true };
+        generation = new ActivityGeneration({ ...context, history: "skip" }, appDataDir, current);
+        void generation.onReady();
+      }
+    },
+  };
 }

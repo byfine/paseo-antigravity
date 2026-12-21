@@ -2,7 +2,7 @@ import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import { isOwnedProviderId } from "../shared/provider-id";
 import type { SwarmWatchEvent } from "../shared/swarm";
 import type { SessionRegistry } from "./session-registry";
-import { isSafeSessionId, resolveAntigravityAppDataDir } from "./subagent-transcript";
+import { isSafeSessionId } from "./subagent-transcript";
 import { readSwarmBoardState } from "./swarm-state";
 
 export { isOwnedProviderId };
@@ -13,14 +13,6 @@ const DEFAULT_TARGET_REFRESH_INTERVAL_MS = 5_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (typeof value === "string") out[key] = value;
-  }
-  return out;
 }
 
 function extractSessionIdFromPersistenceObject(value: unknown): string | undefined {
@@ -106,9 +98,9 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       if (context.signal.aborted) return;
       const serialized = JSON.stringify(event);
       if (serialized === lastSerialized) return;
-      lastSerialized = serialized;
       try {
         await context.push(event);
+        lastSerialized = serialized;
       } catch {
         // Subscription may close concurrently while pushing.
       }
@@ -133,7 +125,9 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
         typeof runtimeInfo?.sessionId === "string" ? runtimeInfo.sessionId : undefined;
       if (runtimeSessionId) {
         const entry = deps.registry.get(runtimeSessionId);
-        if (entry && isSafeSessionId(entry.nativeSessionId)) {
+        if (entry) {
+          if (entry.providerId !== providerId || entry.observable === false ||
+              !isSafeSessionId(entry.nativeSessionId)) return { kind: "missing" };
           return {
             kind: "target",
             target: { nativeSessionId: entry.nativeSessionId, appDataDir: entry.appDataDir },
@@ -144,33 +138,40 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       const nativeSessionId = decodeNativeSessionId(agent);
       if (!nativeSessionId || !isSafeSessionId(nativeSessionId)) return { kind: "missing" };
 
-      const appDataDir =
-        deps.registry.getDefaultAppDataDir(providerId) ??
-        resolveAntigravityAppDataDir({
-          command: "agy",
-          args: ["acp"],
-          env: stringEnv(process.env),
-        });
+      const appDataDir = deps.registry.persistenceDir(providerId, nativeSessionId);
       if (!appDataDir) return { kind: "missing" };
       return { kind: "target", target: { nativeSessionId, appDataDir } };
     };
 
     let target: ResolvedSwarmTarget | null = null;
     let lastResolvedAt = 0;
+    let revision = deps.registry.revision;
+    let cache = {};
+    let hasSnapshot = false;
     while (!context.signal.aborted) {
       if (!deps.isEnabled()) {
         target = null;
         lastResolvedAt = 0;
+        cache = {};
+        hasSnapshot = false;
         await pushIfChanged({ status: "disabled" });
         await waitForNextPoll(pollIntervalMs, context.signal);
         continue;
       }
 
-      if (!target || Date.now() - lastResolvedAt >= targetRefreshIntervalMs) {
+      if (!target || revision !== deps.registry.revision || Date.now() - lastResolvedAt >= targetRefreshIntervalMs) {
         const resolved = await resolveTarget();
-        if (context.signal.aborted) return undefined;
+        if (context.signal.aborted) return;
+        if (!deps.isEnabled()) continue;
+        if (revision !== deps.registry.revision) target = null;
+        revision = deps.registry.revision;
         lastResolvedAt = Date.now();
         if (resolved.kind === "target") {
+          if (target?.appDataDir !== resolved.target.appDataDir ||
+              target.nativeSessionId !== resolved.target.nativeSessionId) {
+            cache = {};
+            hasSnapshot = false;
+          }
           target = resolved.target;
         } else if (resolved.kind === "foreign") {
           target = null;
@@ -189,14 +190,23 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
         }
       }
 
-      let snapshot = null;
+      if (!deps.isEnabled()) continue;
+      let snapshot;
       try {
-        snapshot = await readState(target.appDataDir, target.nativeSessionId);
-      } catch {
-        snapshot = null;
+        snapshot = await readState(target.appDataDir, target.nativeSessionId, {
+          strict: true, signal: context.signal, isEnabled: deps.isEnabled, cache,
+        });
+      } catch (error) {
+        // A transient failure is not evidence that the board disappeared.
+        snapshot = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? null : undefined;
       }
-      if (context.signal.aborted) return undefined;
-
+      if (context.signal.aborted) return;
+      if (!deps.isEnabled() || revision !== deps.registry.revision) continue;
+      if (snapshot === undefined && hasSnapshot) {
+        await waitForNextPoll(pollIntervalMs, context.signal);
+        continue;
+      }
+      hasSnapshot = !!snapshot;
       if (!snapshot) {
         await pushIfChanged({ status: "inactive" });
       } else {

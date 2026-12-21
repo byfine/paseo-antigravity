@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, rm, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -750,6 +752,88 @@ test("history skip seeds baseline silently, replay suppresses wakes, and budget 
   assert.ok(replayEvents.some((e) => e.type === "session.turn" && e.sessionId === "hist-child" && e.state === "completed"));
 });
 
+for (const restart of [false, true]) {
+  test(`disabling during root baseline cancels all subsequent reads (restart=${restart})`, async (t) => {
+    const ws = await makeWorkspace("cancel-baseline");
+    const root = transcriptFile(ws.appDataDir, "parent");
+    await writeJsonl(root, [
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: "Old" } }] },
+      { type: "GENERIC", content: 'Created the following subagent:\n{"conversationId":"old-child"}' },
+    ]);
+    const reads: string[] = [];
+    const open = fs.open;
+    t.mock.method(fs, "open", (file: string, flags: string) => {
+      reads.push(path.basename(file));
+      return open(file, flags);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    const seek = t.mock.method(JsonlFileReader.prototype, "seekToEnd");
+    const original = JsonlFileReader.prototype.readNewLines;
+    let start!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const resumed = new Promise<void>(resolve => { resume = resolve; });
+    let first = true;
+    t.mock.method(JsonlFileReader.prototype, "readNewLines", async function (this: JsonlFileReader, signal: AbortSignal) {
+      const lines = await original.call(this, signal);
+      if (first) {
+        first = false;
+        start();
+        await resumed;
+        assert.equal(signal.aborted, true);
+      }
+      return lines;
+    });
+    const obs = createAntigravityActivityObserver({
+      sessionId: "s", nativeSessionId: "parent", cwd: ws.cwd, launch: ws.launch,
+      history: "skip", emit: () => assert.fail("unexpected event"),
+    }, { enabled: () => true })!;
+    const ready = obs.onReady();
+    await started;
+    obs.setEnabled(false);
+    if (restart) {
+      await writeJsonl(root, []);
+      obs.setEnabled(true);
+      await obs.onReady();
+    }
+    const before = [...reads];
+    resume();
+    await ready;
+    await obs.onClose();
+    assert.deepEqual(reads, before);
+    if (!restart) assert.deepEqual(reads, ["transcript.jsonl"]);
+    else assert.ok(reads.includes("members.json") && reads.includes("plan.json"));
+    assert.equal(seek.mock.callCount(), 0);
+  });
+}
+
+test("worker removal and desired kill override working phase and stop polling", async (t) => {
+  const ws = await makeWorkspace("removed-workers");
+  const events: ActivityObserverEvent[] = [];
+  const members = swarmFile(ws.appDataDir, "root", "members.json");
+  await writeSwarmJson(members, { members: {
+    one: { conversation_id: "one", phase: "working" },
+    two: { conversation_id: "two", phase: "waiting" },
+  } });
+  const reads = t.mock.method(JsonlFileReader.prototype, "readNewLines");
+  const observer = createAntigravityActivityObserver({
+    sessionId: "s", nativeSessionId: "root", cwd: ws.cwd, launch: ws.launch,
+    history: "skip", emit: e => events.push(e),
+  }, { enabled: () => true, pollIntervalMs: 10 })!;
+  t.after(() => observer.onClose());
+  await observer.onReady();
+  observer.onToolCall(makeToolCall({ name: "swarm", id: "recent" }));
+  await writeSwarmJson(members, { members: {
+    one: { conversation_id: "one", phase: "working", desired_state: "KILLED", killed: false },
+  } });
+  await waitFor(() => events.filter(e => e.type === "session.closed").length === 2);
+  await sleep(30);
+  const stopped = reads.mock.callCount();
+  await sleep(60);
+  assert.equal(reads.mock.callCount(), stopped);
+});
+
 test("swarm workers discover from members.json + plan.json, transition working -> waiting -> killed, toggle live, and stop after close", async (t) => {
   const ws = await makeWorkspace("swarm-workers");
   const events: ActivityObserverEvent[] = [];
@@ -835,27 +919,31 @@ test("swarm workers discover from members.json + plan.json, transition working -
   await sleep(70);
   assert.equal(events.length, countWhenDisabled);
 
-  // Toggle enabled back on: polling resumes and picks up new turn + line.
+  // Re-enable shows current membership but skips the disabled interval.
   enabled = true;
   observer.setEnabled(true);
+  await waitFor(() => events.slice(countWhenDisabled).some(e => e.type === "session.opened"));
+  await appendJsonl(w1Transcript, [{ step_index: 4, type: "PLANNER_RESPONSE", content: "After enable" }]);
   await waitFor(() =>
     events.some(
       (e) =>
         e.type === "timeline.item" &&
         e.sessionId === "w-1" &&
         e.item.type === "assistant_message" &&
-        e.item.text === "While disabled",
+        e.item.text === "After enable",
     ),
   );
 
+  assert.ok(!JSON.stringify(events).includes("While disabled"));
+  const beforeKill = events.length;
   // Transition to killed closes the worker permanently.
   await writeSwarmJson(swarmFile(ws.appDataDir, "coord-1", "members.json"), {
     title: "Build Swarm",
     members: {
-      backend: { conversation_id: "w-1", role: "engineer", phase: "killed", killed: true },
+      backend: { conversation_id: "w-1", role: "engineer", phase: "killed", killed: false },
     },
   });
-  await waitFor(() => events.some((e) => e.type === "session.closed" && e.sessionId === "w-1"));
+  await waitFor(() => events.slice(beforeKill).some((e) => e.type === "session.closed" && e.sessionId === "w-1"));
 
   // Trying to resurrect w-1 in members.json does NOT reopen it.
   const closedCount = events.length;
@@ -1167,9 +1255,6 @@ test("nested baseline wake opens ancestors, child->parent message settles turn, 
   obs.onToolCall(makeToolCall({ id: "pm", name: "post_message", status: "completed", input: { text: "hi" } }));
   obs.onToolCall(makeToolCall({ id: "rb", name: "read_board", status: "completed", input: { since: 0 } }));
   obs.onToolCall(makeToolCall({ id: "sw", name: "swarm_wait", status: "in_progress", input: { since: 0 } }));
-  obs.setEnabled(false);
-  obs.setEnabled(false);
-  obs.setEnabled(true);
   await appendJsonl(prePath, [
     { step_index: 1, type: "ERROR_MESSAGE", content: "content err" },
     { step_index: 2, type: "ERROR_MESSAGE" },
@@ -1212,7 +1297,7 @@ test("nested baseline wake opens ancestors, child->parent message settles turn, 
     },
   });
   await writeJsonl(transcriptFile(ws.appDataDir, "solo-w"), [
-    { step_index: 1, type: "PLANNER_RESPONSE", content: "y".repeat(2 * 1024 * 1024 + 50) },
+    { step_index: 1, type: "PLANNER_RESPONSE", content: "界".repeat(1024 * 1024) },
   ]);
   await waitFor(() => events.some((e) => e.type === "session.opened" && e.sessionId === "solo-w"));
   const soloOpened = events.find((e) => e.type === "session.opened" && e.sessionId === "solo-w");

@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { SessionRegistry } from "../server/session-registry.ts";
 import { provider } from "../server/provider.ts";
 import { createLocalActivitySettingsStore } from "../server/settings-store.ts";
 import type { LocalActivitySettingsHandle, LocalActivitySettingsState } from "../server/settings-store.ts";
@@ -51,6 +52,7 @@ function createFixtureScript(dir: string): string {
     scriptPath,
     `
 import readline from "node:readline";
+import { existsSync } from "node:fs";
 const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n");
 const update = (sessionId, value) => send({ method: "session/update", params: { sessionId, update: value } });
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
@@ -64,12 +66,28 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     return update("native-root", { sessionUpdate: "available_commands_update", availableCommands: [] });
   }
   if (m.method === "session/load") {
+    update("native-root", { sessionUpdate: "tool_call", toolCallId: "history-call",
+      title: "invoke_subagent", kind: "other", status: "completed",
+      rawInput: { Role: "Explorer", TypeName: "research", Prompt: "Inspect repo" } });
     reply({ modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] } });
     return update("native-root", { sessionUpdate: "available_commands_update", availableCommands: [] });
   }
   if (m.method === "session/close") return reply({});
   if (m.method === "session/prompt") {
     const text = (m.params?.prompt ?? []).map((b) => b.text ?? "").join(" ");
+    if (text.includes("LIVE_CHILD")) {
+      update("native-root", { sessionUpdate: "tool_call", toolCallId: "live-call",
+        name: "invoke_subagent", title: "invoke_subagent", kind: "other", status: "in_progress",
+        rawInput: { Role: "Reviewer", Prompt: "Review" } });
+      const timer = setInterval(() => {
+        if (!existsSync("release-call")) return;
+        clearInterval(timer);
+        update("native-root", { sessionUpdate: "tool_call_update", toolCallId: "live-call",
+          status: "completed", rawOutput: "created" });
+        reply({ stopReason: "end_turn" });
+      }, 10);
+      return;
+    }
     if (text.includes("EMIT_DEFINE_SUBAGENT")) {
       update("native-root", {
         sessionUpdate: "tool_call",
@@ -110,6 +128,41 @@ async function waitFor(
     }
     await sleep(15);
   }
+}
+
+for (const kind of ["wrapped", "remote"]) {
+  test(`provider registers ${kind} sessions as unobservable even with a persistence ID`, async (t) => {
+    const sessionRegistry = new SessionRegistry();
+    const providerId = "better-paseo-antigravity";
+    sessionRegistry.setDefaultAppDataDir(providerId, "/previous");
+    let emit!: (event: ProviderEvent) => void;
+    const conn = await provider({
+      sessionRegistry,
+      checkVersion: async () => "1.6.1",
+      runAcpProvider: () => ({
+        id: "mock", label: "mock", connect: async () => ({
+          version: 1, capabilities: [],
+          onEvent(listener) { emit = listener; return () => {}; },
+          async send() {
+            emit({ type: "session.opened", sessionId: "s", requestId: "open", cwd: "/",
+              capabilities: [], restoration: "core", persistence: { version: 1, data: { sessionId: "native" } } });
+          },
+          async close() {},
+        }),
+      }),
+    }).connect({
+      versions: [1], capabilities: [],
+      launch: { command: "mock", args: kind === "remote" ? ["--remote-agent"] : [], env: {} },
+    });
+    t.after(() => conn.close());
+    await conn.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip",
+      config: { cwd: "/", env: {}, settings: {}, mcpServers: {}, persist: true,
+        ...(kind === "wrapped" ? { wrap: ["wrapper"] } : {}) },
+    });
+    assert.equal(sessionRegistry.get("s")?.observable, false);
+    assert.equal(sessionRegistry.persistenceDir(providerId, "native"), undefined);
+    if (kind === "remote") assert.equal(sessionRegistry.getDefaultAppDataDir(providerId), undefined);
+  });
 }
 
 test("provider emits no subsessions by default when localActivityStore is omitted", async (t) => {
@@ -214,13 +267,14 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
   const { store: localActivityStore, setEnabled } = createFakeLocalActivityStore(true);
   t.after(() => localActivityStore.dispose());
 
-  const conn = await provider({ checkVersion: async () => "1.6.1", localActivityStore }).connect({
+  const sessionRegistry = new SessionRegistry();
+  const conn = await provider({ checkVersion: async () => "1.6.1", localActivityStore, sessionRegistry }).connect({
     versions: [1],
     capabilities: ["prompt.message", "session.persistence", "session.subsession"],
     launch: {
       command: process.execPath,
-      args: [script, `--app-data-dir=${appDataDir}`],
-      env: { PATH: process.env.PATH ?? "" },
+      args: [script],
+      env: { PATH: process.env.PATH ?? "", ANTIGRAVITY_HOME: root },
     },
   });
   t.after(() => conn.close());
@@ -234,9 +288,12 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
     sessionId: "s",
     history: "replay",
     persistence: { version: 1, data: { sessionId: "native-root" } },
-    config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: true },
+    config: { cwd: root, env: { ANTIGRAVITY_HOME: appDataDir }, settings: {}, mcpServers: {}, persist: true },
   });
   await waitFor(events, (e) => e.type === "session.ready" && e.sessionId === "s");
+  const entry = sessionRegistry.get("s");
+  assert.ok(entry && entry.observable !== false);
+  assert.equal(entry.appDataDir, appDataDir);
   await waitFor(events, (e) => e.type === "session.opened" && e.sessionId === subagentId);
   await waitFor(events, (e) => e.type === "session.opened" && e.sessionId === workerId);
 
@@ -253,6 +310,16 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
   assert.ok(subOpen?.type === "session.opened");
   assert.equal(subOpen.parentSessionId, "s");
   assert.equal(subOpen.restoration, "parent");
+  assert.equal(subOpen.toolCallId, "history-call");
+  function assertLinked(callId: string, childId: string) {
+    const last = events.filter((e) => e.type === "timeline.item" && e.sessionId === "s" &&
+      e.item.type === "tool_call" && e.item.callId === callId).at(-1);
+    assert.ok(last?.type === "timeline.item" && last.item.type === "tool_call");
+    assert.equal(last.item.status, "completed");
+    assert.equal(last.item.detail.type, "sub_agent");
+    assert.equal(last.item.detail.childSessionId, childId);
+  }
+  assertLinked("history-call", subagentId);
 
   const workerOpen = events.find((e) => e.type === "session.opened" && e.sessionId === workerId);
   assert.ok(workerOpen?.type === "session.opened");
@@ -269,7 +336,7 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
       input: { type: "message", content: [{ type: "text", text: "EMIT_DEFINE_SUBAGENT" }] },
     },
   });
-  await waitFor(events, (e) => e.type === "session.turn" && e.state === "completed");
+  await waitFor(events, (e) => e.type === "session.turn" && e.sessionId === "s" && e.state === "completed");
   assert.equal(JSON.stringify(events).includes("TOP_SECRET_SYSTEM_PROMPT"), false);
 
   // Toggle local activity off -> new swarm worker added while off is NOT emitted
@@ -293,14 +360,37 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
   await sleep(350);
   assert.equal(events.slice(countBeforeWorker2).some((e) => "sessionId" in e && e.sessionId === worker2Id), false);
 
+  setEnabled(true);
+  await waitFor(events, e => e.type === "session.opened" && e.sessionId === worker2Id);
+  const start = events.length;
+  await conn.send({ type: "session.prompt", sessionId: "s", prompt: {
+    clientMessageId: "live-msg", delivery: "auto",
+    input: { type: "message", content: [{ type: "text", text: "LIVE_CHILD" }] },
+  } });
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "tool_call" &&
+    e.item.callId === "live-call", start);
+  appendFileSync(rootTranscript, [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: "Reviewer", Prompt: "Review" } }] },
+    { type: "GENERIC", content: 'Created the following subagent:\n{"conversationId":"live-child"}' },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  await waitFor(events, e => e.type === "session.opened" && e.sessionId === "live-child" &&
+    e.toolCallId === "live-call", start);
+  writeFileSync(path.join(root, "release-call"), "");
+  await waitFor(events, e => e.type === "session.turn" && e.sessionId === "s" && e.state === "completed", start);
+  assertLinked("live-call", "live-child");
+
   // Close parent -> zero child events after session.closed
   await conn.send({ type: "session.close", requestId: "close-s", sessionId: "s" });
   await waitFor(events, (e) => e.type === "session.closed" && e.sessionId === "s");
   const parentClosedIdx = events.findIndex((e) => e.type === "session.closed" && e.sessionId === "s");
   assert.ok(parentClosedIdx >= 0);
+  for (const id of ["live-child", workerId, worker2Id]) {
+    assert.ok(events.slice(start, parentClosedIdx).some(e => e.type === "session.closed" && e.sessionId === id));
+  }
+  assert.equal(sessionRegistry.get("s"), undefined);
   await sleep(100);
   const afterCloseChild = events
     .slice(parentClosedIdx + 1)
-    .filter((e) => "sessionId" in e && (e.sessionId === subagentId || e.sessionId === workerId || e.sessionId === worker2Id));
+    .filter((e) => "sessionId" in e && (e.sessionId === subagentId || e.sessionId === workerId || e.sessionId === worker2Id || e.sessionId === "live-child"));
   assert.deepEqual(afterCloseChild, []);
 });

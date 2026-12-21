@@ -102,7 +102,8 @@ function normalizePhase(
   rawWakeMode: string | undefined,
   killed: boolean,
 ): SwarmMemberPhase {
-  if (killed) return "killed";
+  const desiredState = rawDesiredState?.trim().toLowerCase();
+  if (killed || desiredState === "killed") return "killed";
   const phase = rawPhase?.trim().toLowerCase();
   switch (phase) {
     case "working":
@@ -121,10 +122,7 @@ function normalizePhase(
     case "starting":
       return phaseFromWakeMode(rawWakeMode);
   }
-  const desiredState = rawDesiredState?.trim().toLowerCase();
   switch (desiredState) {
-    case "killed":
-      return "killed";
     case "stopped":
       return "stopped";
     case "running":
@@ -134,17 +132,38 @@ function normalizePhase(
   }
 }
 
+interface ReadOptions {
+  signal?: AbortSignal;
+  isEnabled?: () => boolean;
+  strict?: boolean;
+  cache?: BoardCache;
+}
+
+function checkActive(options: ReadOptions) {
+  options.signal?.throwIfAborted();
+  if (options.isEnabled && !options.isEnabled()) throw new Error("Local activity disabled");
+}
+
+function handleReadError(error: unknown, options: ReadOptions) {
+  if (options.strict && (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+}
+
 async function readJsonFile(
   filePath: string,
+  options: ReadOptions,
 ): Promise<{ data: unknown; mtimeMs: number } | null> {
   let handle;
   try {
+    checkActive(options);
     handle = await open(filePath, "r");
+    checkActive(options);
     const info = await handle.stat();
     if (!info.isFile() || info.size > MAX_JSON_BYTES) return null;
+    checkActive(options);
     const raw = await handle.readFile({ encoding: "utf8" });
     return { data: JSON.parse(raw), mtimeMs: info.mtimeMs };
-  } catch {
+  } catch (error) {
+    handleReadError(error, options);
     return null;
   } finally {
     await handle?.close();
@@ -154,51 +173,59 @@ async function readJsonFile(
 async function visitJsonlLines(
   filePath: string,
   onLine: (line: string) => void,
+  options: ReadOptions,
+  shouldRead?: (mtimeMs: number, size: number) => boolean,
 ): Promise<number | null> {
   let handle;
   try {
+    checkActive(options);
     handle = await open(filePath, "r");
+    checkActive(options);
     const info = await handle.stat();
     if (!info.isFile()) return null;
-    let offset = info.size > MAX_JSONL_BYTES ? info.size - MAX_JSONL_BYTES : 0;
-    const skippingPartialFirstLine = offset > 0;
-    let skippedFirst = false;
-    let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    if (shouldRead && !shouldRead(info.mtimeMs, info.size)) return info.mtimeMs;
+    let offset = Math.max(0, info.size - MAX_JSONL_BYTES);
+    let discarding = offset > 0;
+    let parts: Buffer[] = [];
+    let length = 0;
+    const flush = () => {
+      if (!discarding && length) {
+        const line = Buffer.concat(parts, length).toString("utf8").replace(/\r$/, "");
+        if (line) onLine(line);
+      }
+      parts = [];
+      length = 0;
+      discarding = false;
+    };
 
     while (offset < info.size) {
-      const chunkSize = Math.min(READ_CHUNK_BYTES, info.size - offset);
-      const buffer = Buffer.allocUnsafe(chunkSize);
-      const { bytesRead } = await handle.read(buffer, 0, chunkSize, offset);
-      if (bytesRead <= 0) break;
+      checkActive(options);
+      const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, info.size - offset));
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+      if (!bytesRead) throw new Error("File truncated during read");
       offset += bytesRead;
-
-      const combined =
-        pending.length > 0
-          ? Buffer.concat([pending, buffer.subarray(0, bytesRead)])
-          : buffer.subarray(0, bytesRead);
-      const lastNewline = combined.lastIndexOf(0x0a);
-      if (lastNewline < 0) {
-        pending = combined.length > MAX_LINE_BYTES ? Buffer.alloc(0) : Buffer.from(combined);
-        continue;
-      }
-      pending = Buffer.from(combined.subarray(lastNewline + 1));
-      if (pending.length > MAX_LINE_BYTES) pending = Buffer.alloc(0);
-      const lines = combined.subarray(0, lastNewline).toString("utf8").split("\n");
-      for (const line of lines) {
-        if (skippingPartialFirstLine && !skippedFirst) {
-          skippedFirst = true;
-          continue;
+      const chunk = buffer.subarray(0, bytesRead);
+      for (let start = 0; start < bytesRead;) {
+        const newline = chunk.indexOf(0x0a, start);
+        const end = newline === -1 ? bytesRead : newline;
+        if (!discarding) {
+          length += end - start;
+          if (length > MAX_LINE_BYTES) {
+            discarding = true; // Never parse a suffix, even at EOF.
+            parts = [];
+          } else {
+            parts.push(chunk.subarray(start, end));
+          }
         }
-        const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
-        if (trimmed.length > 0) onLine(trimmed);
+        if (newline === -1) break;
+        flush();
+        start = newline + 1;
       }
     }
-    if (pending.length > 0) {
-      const tail = pending.toString("utf8").replace(/\r$/, "").trim();
-      if (tail.length > 0 && (!skippingPartialFirstLine || skippedFirst)) onLine(tail);
-    }
+    flush();
     return info.mtimeMs;
-  } catch {
+  } catch (error) {
+    handleReadError(error, options);
     return null;
   } finally {
     await handle?.close();
@@ -209,18 +236,20 @@ export interface SwarmMembersAndPlan {
   title?: string;
   plan?: SwarmPlan;
   members: SwarmMember[];
+  membersKnown: boolean;
   mtimeMs: number;
 }
 
 export async function readSwarmMembersAndPlan(
   appDataDir: string,
   nativeSessionId: string,
+  options: ReadOptions = {},
 ): Promise<SwarmMembersAndPlan | null> {
   if (!isSafeSessionId(nativeSessionId)) return null;
   const dir = swarmDir(appDataDir, nativeSessionId);
   const [membersFile, planFile] = await Promise.all([
-    readJsonFile(path.join(dir, "members.json")),
-    readJsonFile(path.join(dir, "plan.json")),
+    readJsonFile(path.join(dir, "members.json"), options),
+    readJsonFile(path.join(dir, "plan.json"), options),
   ]);
   const parsedPlan = planFile ? rawPlanSchema.safeParse(planFile.data) : null;
   const plan = parsedPlan?.success ? parsedPlan.data : undefined;
@@ -234,7 +263,7 @@ export async function readSwarmMembersAndPlan(
     const parsed = rawSwarmMemberSchema.safeParse(entry);
     if (!parsed.success || !isSafeSessionId(parsed.data.conversation_id)) continue;
     const raw = parsed.data;
-    const killed = raw.killed === true;
+    const phase = normalizePhase(raw.phase, raw.desired_state, raw.wake_mode, raw.killed === true);
     const role = trimmedString(raw.role);
     const model =
       trimmedString(raw.applied_model) ??
@@ -252,8 +281,8 @@ export async function readSwarmMembersAndPlan(
       ...(desiredState ? { desiredState } : {}),
       ...(workspaceMode ? { workspaceMode } : {}),
       ...(workspace ? { workspace } : {}),
-      phase: normalizePhase(raw.phase, raw.desired_state, raw.wake_mode, killed),
-      killed,
+      phase,
+      killed: phase === "killed",
       ...(raw.last_read_seq !== undefined ? { lastReadSeq: raw.last_read_seq } : {}),
       ...(task ? { task } : {}),
     });
@@ -267,18 +296,26 @@ export async function readSwarmMembersAndPlan(
     ...(title ? { title } : {}),
     ...(plan ? { plan } : {}),
     members,
+    membersKnown: parsedMembersFile?.success === true,
     mtimeMs,
   };
 }
 
-async function readBoardPosts(
-  boardPath: string,
-): Promise<{
+interface BoardResult {
   board: SwarmBoardPost[];
   totalBoardCount: number;
   boardTruncated: boolean;
   mtimeMs: number | null;
-}> {
+}
+
+// One entry per subscription. Cache only the bounded, sanitized result.
+interface BoardCache {
+  entry?: { path: string; size: number; result: BoardResult };
+}
+
+async function readBoardPosts(boardPath: string, options: ReadOptions): Promise<BoardResult> {
+  let size = 0;
+  let cached: BoardResult | undefined;
   const board: SwarmBoardPost[] = [];
   let totalBoardCount = 0;
 
@@ -303,14 +340,26 @@ async function readBoardPosts(
     if (board.length > MAX_BOARD_POSTS) {
       board.shift();
     }
+  }, options, (mtime, bytes) => {
+    size = bytes;
+    const entry = options.cache?.entry;
+    if (entry?.path === boardPath && entry.size === bytes && entry.result.mtimeMs === mtime) {
+      cached = entry.result;
+      return false;
+    }
+    return true;
   });
-
-  return {
+  if (cached) return cached;
+  const result = {
     board,
     totalBoardCount,
-    boardTruncated: totalBoardCount > MAX_BOARD_POSTS,
+    boardTruncated: size > MAX_JSONL_BYTES || totalBoardCount > MAX_BOARD_POSTS,
     mtimeMs,
   };
+  if (options.cache) {
+    options.cache.entry = mtimeMs === null ? undefined : { path: boardPath, size, result };
+  }
+  return result;
 }
 
 interface PendingRootCall {
@@ -320,6 +369,7 @@ interface PendingRootCall {
 
 async function readChildTranscriptSettlement(
   transcriptPath: string,
+  options: ReadOptions,
 ): Promise<{ settled: boolean; mtimeMs: number | null }> {
   let sawPlanner = false;
   let lastPlannerHadToolCalls = false;
@@ -340,7 +390,7 @@ async function readChildTranscriptSettlement(
     if (step.type === "GENERIC" && pendingCalls > 0) {
       pendingCalls -= 1;
     }
-  });
+  }, options);
 
   if (mtimeMs === null) {
     return { settled: true, mtimeMs: null };
@@ -357,6 +407,7 @@ async function readTranscriptSubagents(
   appDataDir: string,
   nativeSessionId: string,
   excludedIds: Set<string>,
+  options: ReadOptions,
 ): Promise<{ subagents: SwarmSubagentSummary[]; mtimeMs: number | null }> {
   const transcriptPath = defaultTranscriptPath(appDataDir, nativeSessionId);
   const byId = new Map<string, SwarmSubagentSummary>();
@@ -440,14 +491,14 @@ async function readTranscriptSubagents(
       const target = byId.get(recipient);
       if (target && target.status === "idle") target.status = "running";
     }
-  });
+  }, options);
 
   let maxMtimeMs = mtimeMs;
   for (const id of receivedReply) {
     const target = byId.get(id);
     if (!target || target.status !== "running") continue;
     const childResult = await readChildTranscriptSettlement(
-      defaultTranscriptPath(appDataDir, id),
+      defaultTranscriptPath(appDataDir, id), options,
     );
     if (childResult.settled) target.status = "idle";
     if (maxMtimeMs !== null && childResult.mtimeMs !== null) {
@@ -461,14 +512,15 @@ async function readTranscriptSubagents(
 export async function readSwarmBoardState(
   appDataDir: string,
   nativeSessionId: string,
+  options: ReadOptions = {},
 ): Promise<SwarmBoardSnapshot | null> {
   if (!isSafeSessionId(nativeSessionId)) return null;
   const dir = swarmDir(appDataDir, nativeSessionId);
 
   const [metaFile, membersAndPlan, boardResult] = await Promise.all([
-    readJsonFile(path.join(dir, "swarm.json")),
-    readSwarmMembersAndPlan(appDataDir, nativeSessionId),
-    readBoardPosts(path.join(dir, "board.jsonl")),
+    readJsonFile(path.join(dir, "swarm.json"), options),
+    readSwarmMembersAndPlan(appDataDir, nativeSessionId, options),
+    readBoardPosts(path.join(dir, "board.jsonl"), options),
   ]);
 
   const parsedMeta = metaFile ? swarmMetaSchema.safeParse(metaFile.data) : null;
@@ -479,6 +531,7 @@ export async function readSwarmBoardState(
     appDataDir,
     nativeSessionId,
     memberIds,
+    options,
   );
 
   const hasSwarmData =
@@ -500,6 +553,7 @@ export async function readSwarmBoardState(
   );
   if (maxMtimeMs <= 0) {
     // Fallback if a filesystem omits mtimes.
+    checkActive(options);
     const dirInfo = await stat(dir).catch(() => null);
     maxMtimeMs = dirInfo?.mtimeMs ?? 0;
   }

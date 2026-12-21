@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID } from "../shared/provider-id";
+import { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID, isOwnedProviderId } from "../shared/provider-id";
 
 export { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID };
 
@@ -30,8 +30,7 @@ export function configuredProviderIds(home = process.env.PASEO_HOME ?? "~/.paseo
   if (!record(config) || !record(config.agents) || !record(config.agents.providers)) return [];
   return Object.entries(config.agents.providers)
     .filter(([id, entry]) =>
-      id.startsWith(CUSTOM_PREFIX) &&
-      /^[a-z0-9][a-z0-9-]*$/.test(id.slice(CUSTOM_PREFIX.length)) &&
+      id !== DEFAULT_PROVIDER_ID && isOwnedProviderId(id) &&
       record(entry) && !Object.hasOwn(entry, "extends") && entry.enabled !== false,
     )
     .map(([id]) => id)
