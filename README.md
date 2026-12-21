@@ -237,6 +237,10 @@ Costs and limits:
 - When an active turn has an open wire `session/prompt` (including during `/swarm`, `invoke_subagent`, or deferred turns), `delivery: "steer"` prompts are forwarded directly over the ACP wire via serialized `session/prompt` handoffs without canceling the in-flight turn. Text, images (when `prompt.image` is negotiated), slash commands, and supported attachments are converted to ACP prompt blocks; unsupported shapes or `outputSchema` requests fall back to the SDK.
 - `swarm` and `swarm_wait` calls are tracked as turn-scoped background guards so SSE stall recovery does not interrupt waiting coordinators, and `swarm`, `post_message`, `read_board`, and `swarm_wait` render bounded plain-text tool cards without exposing raw board payloads or private files.
 
+## Local activity monitor (opt-in)
+
+- **Off by default** in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). When enabled, the plugin performs strictly read-only observation of local Antigravity `transcript.jsonl` and `swarm/` files for sessions owned by this plugin to project `invoke_subagent` and `/swarm` workers as native Paseo `session.subsession` entries (with `define_subagent` `SystemPrompt` redaction and worktree `cwd` propagation). No native subagents are disabled or rerouted, and turning the toggle off stops active observers immediately.
+
 ## Development
 
 ```bash
