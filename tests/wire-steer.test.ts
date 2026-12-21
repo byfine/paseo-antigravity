@@ -500,11 +500,11 @@ test("a draining steer keeps the original Stop and reconciliation deadlines", ()
 });
 
 test("cancel race during pending steer cancels steer and tracks ownerWireId in Stop deadline", async () => {
-  const t = makeCli("happy", { startup: 5000, cancel: 80 });
+  const t = makeCli("happy", { startup: 5000, cancel: 5000 });
   const writer = t.stream.writable.getWriter();
   const reader = t.stream.readable.getReader();
   try {
-    t.watch.startTurn("turn", 0);
+    t.watch.startTurn("turn", Date.now());
     await writer.write({ jsonrpc: "2.0", id: 33, method: "session/prompt", params: { sessionId: "s", prompt: [] } } as AcpStreamMessage);
     await readNext(reader);
 
@@ -516,7 +516,7 @@ test("cancel race during pending steer cancels steer and tracks ownerWireId in S
     await readNext(reader); // steered-2
 
     // Stop against steered owner verifies requestStop / beginCancelWrite / cancelPrompts track ownerWireId.
-    const token = t.watch.requestStop(1000, "user")!;
+    const token = t.watch.requestStop(Date.now(), "user")!;
     assert.notEqual(token, undefined);
     await writer.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s" } } as AcpStreamMessage);
     t.watch.acknowledgeStop(token);
