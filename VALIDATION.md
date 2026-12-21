@@ -1,11 +1,11 @@
 # Better Paseo Antigravity validation
 
-## Integration checks: native steer, local activity and Swarm Board
+## 0.15.0 release: native wire steer, opt-in local subsessions and Swarm Board (#23, #24, #25, #26)
 
 - Both SDK suites (`0.17.3` and `0.22.0`) use mock ACP processes and temporary local files. The wire-steer tests cover negotiated capabilities, single-prompt ownership, ordered handoff, timeouts, Stop, SDK fallback and bounded tracking of unanswered steer RPCs after abnormal predecessor termination. Only live `swarm(action:add)` and `swarm_wait` establish board-related background guards. Parent and child cards, sparse updates and native board approval inputs redact board content independently of monitoring.
 - `local-activity` defaults off. Its only file access is read-only observation of plugin-owned local sessions and their children (`transcript.jsonl` and `.system_generated/swarm/`). Tests cover merged session environments, early replay correlation, final `sub_agent` cards with `detail.childSessionId`, child-before-parent close, worker removal, out-of-session URIs, symlinks, non-regular files, oversized JSONL across polls, hot cancellation and silent EOF baseline retries after transient member or worker read failures. No private session database, credential access or subagent rerouting is required.
 - Subscription tests cover provider and directory isolation, wrapped/remote exclusions, rapid disable/re-enable during refresh or reads, registry replacement or removal during resolution, retry after push failure, transient read errors, oversized lines, byte/post truncation and unchanged-board caching. The React harness checks Swarm Board and composer pill isolation across hosts, workspaces and agents, disconnection, and preview-only navigation without a panel API.
-- Local checks passed: `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `git diff --check`. Each suite skipped 10 Windows-only tests. These are not live-account, desktop/mobile UI or Windows validation.
+- Automated checks passed on macOS, Ubuntu and Windows GitHub Actions (Node 24, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `git diff --check`; CI runs `50799757620` and `50799757610`). macOS local runs skipped 10 Windows-only tests. These are not live-account or interactive desktop/mobile UI validation.
 
 | SDK | Passed | Failed | Lines | Branches | Functions |
 | --- | ---: | ---: | ---: | ---: | ---: |

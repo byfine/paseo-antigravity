@@ -7,11 +7,11 @@
     "assets/plan-quota-usage.png",
     "assets/sse-stall-recovery.png"
   ],
-  "description": "Stability-first Antigravity CLI (agy acp) provider and plan-quota usage source: official agy -p /usage quota reporting (on by default with a plugin settings toggle), optional SSE stall auto-recovery and Paseo MCP lazy proxy (both off by default), background-task protection, reliable cleanup, history replay and diagnostics.",
+  "description": "Stability-first Antigravity CLI (agy acp) provider and plan-quota usage source: official agy -p /usage quota reporting (on by default with a plugin settings toggle), native mid-turn wire steer, optional SSE stall auto-recovery, Paseo MCP lazy proxy and read-only local subagent/Swarm Board observation (all off by default), background-task protection, reliable cleanup, history replay and diagnostics.",
   "translations": {
     "zh-CN": {
       "name": "Better Paseo Antigravity",
-      "description": "专注长会话稳定性的 Antigravity CLI（agy acp）Provider 与套餐用量数据源：默认开启基于官方 agy -p /usage 的套餐额度展示（可在插件设置中一键关闭），可选 SSE 静默自动恢复与 Paseo MCP 延迟代理（均默认关闭），保护后台任务，保留可靠清理、休眠重算、历史回放与真实诊断。"
+      "description": "专注长会话稳定性的 Antigravity CLI（agy acp）Provider 与套餐用量数据源：默认开启基于官方 agy -p /usage 的套餐额度展示（可在插件设置中一键关闭），支持活动轮次原生 wire steer，可选 SSE 静默自动恢复、Paseo MCP 延迟代理与只读本地子代理／Swarm Board 观测（均默认关闭），保护后台任务，保留可靠清理、休眠重算、历史回放与真实诊断。"
     }
   },
   "requirements": {
