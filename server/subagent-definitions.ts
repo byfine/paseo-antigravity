@@ -1,4 +1,5 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
+import { boardInput, boardOutput, isBoardTool, type BoardTool } from "./board-tools";
 
 type Fields = Record<string, unknown>;
 const record = (value: unknown): Fields | undefined =>
@@ -29,8 +30,8 @@ export function publicDefinition(input: unknown) {
 /** The SDK reads permission input directly from the wire and may copy raw
  * output into errors. Filter before either path, including the first sparse
  * frame. Retain only identity for later updates, never prompts or echoes. */
-export class SubagentDefinitions {
-  private identities = new Map<string, Identity>();
+export class NativeToolCards {
+  private identities = new Map<string, Identity | BoardTool>();
   clear() { this.identities.clear(); }
 
   map(frame: AcpStreamMessage): AcpStreamMessage {
@@ -44,19 +45,29 @@ export class SubagentDefinitions {
         (!permission && call.sessionUpdate !== "tool_call" && call.sessionUpdate !== "tool_call_update")) return frame;
     const key = JSON.stringify([params.sessionId, call.toolCallId]);
     const input = call.rawInput ?? call.args;
-    const identity = call.mcp ? "mcp" : definitionIdentity(call.name, call.title, input, this.identities.get(key));
-    if (identity) this.identities.set(key, identity);
+    const previous = this.identities.get(key);
+    // A title is presentation, not a stable identifier. Remember native board
+    // calls across sparse updates and approvals, scoped to this transport/session.
+    const known = !call.name && isBoardTool(previous) ? previous : undefined;
+    const identity = call.mcp ? "mcp" : known ?? definitionIdentity(call.name, call.title, input,
+      isBoardTool(previous) ? undefined : previous);
+    const name = known ?? call.name ?? call.title;
+    const board = identity !== "mcp" && isBoardTool(name) ? name : undefined;
+    const next = board ?? identity;
+    if (next) this.identities.set(key, next);
     else this.identities.delete(key);
-    if (identity !== "definition") return frame;
+    if (!board && next !== "definition") return frame;
 
-    // Allowlist rather than trying to find every way a failed call can echo
-    // its definition (title, content blocks, args, rawOutput, ...).
+    // Allowlist rather than trying to find every possible echo (including
+    // content blocks, args, locations, title and raw output on failed calls).
+    const publicInput = board ? boardInput(board, input) : publicDefinition(input);
     const safe = {
       ...(!permission && { sessionUpdate: call.sessionUpdate }),
-      toolCallId: call.toolCallId, name: "define_subagent", title: "define_subagent",
+      toolCallId: call.toolCallId,
+      name: board ?? "define_subagent", title: board ?? "define_subagent",
       status: call.status, kind: call.kind,
-      ...(input != null ? { rawInput: publicDefinition(input) } : permission ? { rawInput: null } : {}),
-      rawOutput: null,
+      ...(input != null ? { rawInput: publicInput } : permission ? { rawInput: null } : {}),
+      rawOutput: board ? boardOutput(board, call.rawOutput) : null,
     };
     return { ...frame, params: { ...params, [field]: safe } } as AcpStreamMessage;
   }

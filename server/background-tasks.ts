@@ -1,3 +1,5 @@
+import { isBoardTool, type BoardTool } from "./board-tools";
+
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
@@ -27,6 +29,7 @@ interface Guard {
  */
 export class BackgroundTasks {
   private pending = new Map<string, Guard>();
+  private boardTools = new Map<string, BoardTool>();
   // Retain identities, never payloads, to prevent late launcher echoes from
   // resurrecting a scope already released at a safe turn boundary/process exit.
   private released = new Set<string>();
@@ -68,6 +71,12 @@ export class BackgroundTasks {
     toolKind?: string,
   ) {
     if (this.released.has(id)) return;
+    // Board prose is never command-launch evidence, even for kind "other".
+    // Permission-only names must survive even when Watch has no running row.
+    if (update.mcp) name = "mcp";
+    name ??= this.boardTools.get(id) ?? (isBoardTool(update.title) ? update.title : undefined);
+    if (isBoardTool(name)) this.boardTools.set(id, name);
+    if (name === "read_board" || name === "post_message") return;
     const input = record(update.rawInput), old = this.pending.get(id);
     // Only shell/command tools (or unnamed non-file/search tools) can launch a
     // background task via output prose. File reads/edits/MCP outputs may quote
@@ -80,9 +89,14 @@ export class BackgroundTasks {
       (canEmitBackgroundText && input.IsDaemon === true) ||
       (name === "schedule" &&
         typeof input.CronExpression === "string" && input.CronExpression.trim().length > 0);
+    const isAsyncLaunch =
+      name === "invoke_subagent" ||
+      name === "schedule" ||
+      name === "swarm_wait" ||
+      (name === "swarm" && input.action === "add");
     const nextKind = old?.kind === "async" ? "async" :
       old?.kind === "command" || name === "run_command" ? "command" :
-      name === "invoke_subagent" || name === "schedule" ? "async" : "unknown";
+      isAsyncLaunch ? "async" : "unknown";
     // Name evidence may arrive in a frame without background text or exit data.
     if (old) old.kind = nextKind;
     const exit = record(update.rawOutput).exit_code;
@@ -92,7 +106,7 @@ export class BackgroundTasks {
       this.release(id);
       return;
     }
-    if (persistent || backgroundText || name === "invoke_subagent" || name === "schedule") {
+    if (persistent || backgroundText || isAsyncLaunch) {
       // Partial updates never downgrade a persistent guard or change its owner.
       this.pending.set(id, {
         scope: persistent || old?.scope === "transport" ? "transport" : "turn",

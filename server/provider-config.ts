@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-export const DEFAULT_PROVIDER_ID = "better-paseo-antigravity";
-export const CUSTOM_PREFIX = DEFAULT_PROVIDER_ID + "-";
+import { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID, isOwnedProviderId } from "../shared/provider-id";
+
+export { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID };
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -29,8 +30,7 @@ export function configuredProviderIds(home = process.env.PASEO_HOME ?? "~/.paseo
   if (!record(config) || !record(config.agents) || !record(config.agents.providers)) return [];
   return Object.entries(config.agents.providers)
     .filter(([id, entry]) =>
-      id.startsWith(CUSTOM_PREFIX) &&
-      /^[a-z0-9][a-z0-9-]*$/.test(id.slice(CUSTOM_PREFIX.length)) &&
+      id !== DEFAULT_PROVIDER_ID && isOwnedProviderId(id) &&
       record(entry) && !Object.hasOwn(entry, "extends") && entry.enabled !== false,
     )
     .map(([id]) => id)
