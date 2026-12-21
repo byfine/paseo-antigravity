@@ -12,7 +12,7 @@ import { readSwarmBoardState, readSwarmMembersAndPlan } from "../server/swarm-st
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(path.join(tmpdir(), "activity-file-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const root = path.join(dir, "app");
   const swarm = path.join(root, "brain", "parent", ".system_generated", "swarm");
   const worker = defaultTranscriptPath(root, "worker");

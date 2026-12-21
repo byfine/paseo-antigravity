@@ -167,7 +167,14 @@ for (const kind of ["wrapped", "remote"]) {
 
 test("provider emits no subsessions by default when localActivityStore is omitted", async (t) => {
   const root = makeTempRoot("provider-subsessions-default-off-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let conn: Awaited<ReturnType<ReturnType<typeof provider>["connect"]>> | undefined;
+  t.after(async () => {
+    try {
+      await conn?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
   const script = createFixtureScript(root);
   const appDataDir = path.join(root, "app-data");
   const swarmDir = path.join(appDataDir, "brain", "native-root", ".system_generated", "swarm");
@@ -181,7 +188,7 @@ test("provider emits no subsessions by default when localActivityStore is omitte
     }),
   );
 
-  const conn = await provider({ checkVersion: async () => "1.6.1" }).connect({
+  conn = await provider({ checkVersion: async () => "1.6.1" }).connect({
     versions: [1],
     capabilities: ["prompt.message", "session.persistence", "session.subsession"],
     launch: {
@@ -190,7 +197,6 @@ test("provider emits no subsessions by default when localActivityStore is omitte
       env: { PATH: process.env.PATH ?? "" },
     },
   });
-  t.after(() => conn.close());
 
   const events: ProviderEvent[] = [];
   conn.onEvent((event) => events.push(event));
@@ -209,7 +215,16 @@ test("provider emits no subsessions by default when localActivityStore is omitte
 
 test("provider emits subagent and swarm worker subsessions after parent open, redacts define_subagent, and stops on toggle off and close", async (t) => {
   const root = makeTempRoot("provider-subsessions-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let conn: Awaited<ReturnType<ReturnType<typeof provider>["connect"]>> | undefined;
+  let disposeStore: (() => void) | undefined;
+  t.after(async () => {
+    try {
+      await conn?.close();
+    } finally {
+      disposeStore?.();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
   const script = createFixtureScript(root);
   const appDataDir = path.join(root, "app-data");
   const rootBrainDir = path.join(appDataDir, "brain", "native-root", ".system_generated");
@@ -265,10 +280,10 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
   ]);
 
   const { store: localActivityStore, setEnabled } = createFakeLocalActivityStore(true);
-  t.after(() => localActivityStore.dispose());
+  disposeStore = () => localActivityStore.dispose();
 
   const sessionRegistry = new SessionRegistry();
-  const conn = await provider({ checkVersion: async () => "1.6.1", localActivityStore, sessionRegistry }).connect({
+  conn = await provider({ checkVersion: async () => "1.6.1", localActivityStore, sessionRegistry }).connect({
     versions: [1],
     capabilities: ["prompt.message", "session.persistence", "session.subsession"],
     launch: {
@@ -277,7 +292,6 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
       env: { PATH: process.env.PATH ?? "", ANTIGRAVITY_HOME: root },
     },
   });
-  t.after(() => conn.close());
 
   const events: ProviderEvent[] = [];
   conn.onEvent((event) => events.push(event));

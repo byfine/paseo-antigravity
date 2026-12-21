@@ -218,10 +218,17 @@ const requireText = (filePath: string) => readFileSync(filePath, "utf8");
 
 test("provider intercepts open-prompt steer on the wire without session/cancel and falls back for errors and non-text blocks", async (t) => {
   const root = makeTempRoot("provider-steer-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let conn: Awaited<ReturnType<ReturnType<typeof provider>["connect"]>> | undefined;
+  t.after(async () => {
+    try {
+      await conn?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
   const script = createFixtureScript(root);
 
-  const conn = await provider({
+  conn = await provider({
     checkVersion: async () => "1.6.1",
   }).connect({
     versions: [1],
@@ -232,7 +239,6 @@ test("provider intercepts open-prompt steer on the wire without session/cancel a
       env: { PATH: process.env.PATH ?? "" },
     },
   });
-  t.after(() => conn.close());
 
 
   const events: ProviderEvent[] = [];
@@ -477,9 +483,16 @@ test("provider intercepts open-prompt steer on the wire without session/cancel a
 
 async function heldTurn(t: TestContext, capabilities = ["prompt.message", "prompt.steer"]) {
   const root = makeTempRoot("provider-held-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let conn: Awaited<ReturnType<ReturnType<typeof provider>["connect"]>> | undefined;
+  t.after(async () => {
+    try {
+      await conn?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
   const script = createFixtureScript(root);
-  const conn = await provider({
+  conn = await provider({
     checkVersion: async () => "1.6.1",
     limits: { startup: 5000, cancel: 300 },
   }).connect({
@@ -487,7 +500,6 @@ async function heldTurn(t: TestContext, capabilities = ["prompt.message", "promp
     capabilities,
     launch: { command: process.execPath, args: [script], env: { PATH: process.env.PATH ?? "" } },
   });
-  t.after(() => conn.close());
   const events: ProviderEvent[] = [];
   conn.onEvent((event) => events.push(event));
   await conn.send({
@@ -595,16 +607,22 @@ for (const missing of ["prompt.steer", "prompt.image", "prompt.command", "unknow
 
 test("deferred steer (openPrompts === 0) bypasses wire steer and passes through to core", async (t) => {
   const root = makeTempRoot("provider-deferred-steer-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let conn: Awaited<ReturnType<ReturnType<typeof provider>["connect"]>> | undefined;
+  t.after(async () => {
+    try {
+      await conn?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
   const script = createFixtureScript(root);
-  const conn = await provider({
+  conn = await provider({
     checkVersion: async () => "1.6.1",
   }).connect({
     versions: [1],
     capabilities: ["prompt.message", "prompt.steer", "session.persistence"],
     launch: { command: process.execPath, args: [script], env: { PATH: process.env.PATH ?? "" } },
   });
-  t.after(() => conn.close());
 
 
   const events: ProviderEvent[] = [];
