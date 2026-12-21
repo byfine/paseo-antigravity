@@ -216,6 +216,7 @@ export interface SwarmMembersAndPlan {
   plan?: SwarmPlan;
   members: SwarmMember[];
   status: ReadStatus;
+  complete: boolean;
   mtimeMs: number;
 }
 
@@ -224,7 +225,7 @@ export async function readSwarmMembersAndPlan(
   nativeSessionId: string,
   options: ReadOptions = {},
 ): Promise<SwarmMembersAndPlan> {
-  if (!isSafeSessionId(nativeSessionId)) return { status: "error", members: [], mtimeMs: 0 };
+  if (!isSafeSessionId(nativeSessionId)) return { status: "error", complete: false, members: [], mtimeMs: 0 };
   const [membersFile, planFile] = await Promise.all([
     readJsonFile(swarmFile(appDataDir, nativeSessionId, "members.json"), options),
     readJsonFile(swarmFile(appDataDir, nativeSessionId, "plan.json"), options),
@@ -238,10 +239,15 @@ export async function readSwarmMembersAndPlan(
     : parsedMembersFile?.success ? "ok" : membersFile === null ? "missing" : "error";
 
   const members: SwarmMember[] = [];
-  const rawMembers = parsedMembersFile?.success ? (parsedMembersFile.data.members ?? {}) : {};
-  for (const [name, entry] of Object.entries(rawMembers)) {
+  const rawMembers = parsedMembersFile?.success ? parsedMembersFile.data.members : undefined;
+  // Valid rows can still be displayed, but a partial list cannot establish absence.
+  let complete = status === "missing" || (status === "ok" && rawMembers !== undefined);
+  for (const [name, entry] of Object.entries(rawMembers ?? {})) {
     const parsed = rawSwarmMemberSchema.safeParse(entry);
-    if (!parsed.success || !isSafeSessionId(parsed.data.conversation_id)) continue;
+    if (!parsed.success || !isSafeSessionId(parsed.data.conversation_id)) {
+      complete = false;
+      continue;
+    }
     const raw = parsed.data;
     const phase = normalizePhase(raw.phase, raw.desired_state, raw.wake_mode, raw.killed === true);
     const role = trimmedString(raw.role);
@@ -277,6 +283,7 @@ export async function readSwarmMembersAndPlan(
     ...(plan ? { plan } : {}),
     members,
     status,
+    complete,
     mtimeMs,
   };
 }

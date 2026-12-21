@@ -608,6 +608,8 @@ class ActivityGeneration {
     for (let index = 0; index < queue.length; index += 1) {
       if (!this.isActive()) return;
       const owner = queue[index]!;
+      // A previously queued sibling can be retired by a manage_subagents step.
+      if (owner !== this.rootOwner && this.children.get(owner.id)?.lifecycle.phase === "closed") continue;
       const lines = await owner.reader.readNewLines(this.controller.signal);
       if (!this.isActive()) return;
       for (const line of lines) {
@@ -618,7 +620,7 @@ class ActivityGeneration {
       }
       if (owner.reader.lastRead === "error") return;
       for (const child of this.childrenByParent.get(owner.id) ?? []) {
-        if (child.kind === "swarm" || visited.has(child.id)) continue;
+        if (child.kind === "swarm" || child.lifecycle.phase === "closed" || visited.has(child.id)) continue;
         visited.add(child.id);
         queue.push(child);
       }
@@ -627,6 +629,7 @@ class ActivityGeneration {
     if (!(await this.syncSwarmMembers({ emit: false }))) return;
     for (const child of this.children.values()) {
       if (!this.isActive()) return;
+      if (child.lifecycle.phase === "closed") continue;
       if (await child.reader.seekToEnd(this.controller.signal) === "error") return;
     }
     this.baselineSeeded = this.isActive();
@@ -638,7 +641,7 @@ class ActivityGeneration {
     const state = await readSwarmMembersAndPlan(
       this.appDataDir, this.context.nativeSessionId, { signal: this.controller.signal },
     );
-    if (!this.isActive() || state.status === "error") return false;
+    if (!this.isActive() || !state.complete) return false;
     if (state.status === "missing") return true;
 
     const live = new Set(state.members.filter((m) => m.phase !== "killed").map((m) => m.conversationId));
@@ -1467,6 +1470,7 @@ class ActivityGeneration {
       this.emitEvent({ type: "session.closed", sessionId: child.id }, options);
     }
     child.pendingToolCalls.length = 0;
+    child.reader.retire();
     child.lifecycle = { phase: "closed" };
   }
 

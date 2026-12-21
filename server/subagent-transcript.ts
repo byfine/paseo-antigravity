@@ -282,14 +282,21 @@ export class JsonlFileReader {
     this.file = { appDataDir, sessionId, filePath };
   }
 
+  retire(): void {
+    // Closed children stay as tombstones; release any buffered partial line.
+    this.pending = new JsonlLines();
+  }
+
   async seekToEnd(signal?: AbortSignal): Promise<ReadStatus> {
     let handle;
     try {
       const opened = await openActivityFile(this.file, signal);
       handle = opened.handle;
+      signal?.throwIfAborted();
       const size = opened.info.size;
       const tail = Buffer.alloc(1);
       if (size && !(await handle.read(tail, 0, 1, size - 1)).bytesRead) return "error";
+      signal?.throwIfAborted();
       this.offset = size;
       this.pending = new JsonlLines(size > 0 && tail[0] !== 0x0a);
       return "ok";
@@ -306,6 +313,7 @@ export class JsonlFileReader {
     try {
       const opened = await openActivityFile(this.file, signal);
       handle = opened.handle;
+      signal?.throwIfAborted();
       const limit = opened.info.size;
       if (limit < this.offset) {
         this.offset = 0;
@@ -315,6 +323,7 @@ export class JsonlFileReader {
         const chunkSize = Math.min(READ_CHUNK_BYTES, limit - this.offset);
         const buffer = Buffer.allocUnsafe(chunkSize);
         const { bytesRead } = await handle.read(buffer, 0, chunkSize, this.offset);
+        signal?.throwIfAborted();
         if (!bytesRead) throw new Error("Transcript truncated during read");
         this.offset += bytesRead;
         this.pending.push(buffer.subarray(0, bytesRead), line => lines.push(line));

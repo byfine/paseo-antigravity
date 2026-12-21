@@ -9,8 +9,8 @@
 
 | SDK | Passed | Failed | Lines | Branches | Functions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0.17.3 | 1038 | 0 | 98.90% | 93.92% | 96.06% |
-| 0.22.0 | 1080 | 0 | 98.96% | 94.01% | 96.31% |
+| 0.17.3 | 1045 | 0 | 98.91% | 93.98% | 96.07% |
+| 0.22.0 | 1087 | 0 | 98.95% | 94.04% | 96.31% |
 
 ## 0.14.0 release: Paseo 0.22.0 ACP parity, blocked-turn diagnostics (#22), and native todo / subagent cards
 

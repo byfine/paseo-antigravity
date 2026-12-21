@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -65,6 +66,52 @@ test("activity reads reject symlinks in the directory chain and at every leaf", 
   assert.equal(await readSwarmBoardState(root, "parent"), null);
 });
 
+for (const stage of ["open", "stat", "before-seek", "before-read"]) {
+  test(`abort at ${stage} starts no further activity I/O except closing the handle`, async t => {
+    const { root, worker } = await fixture(t);
+    await writeFile(worker, "nonempty\n");
+    const controller = new AbortController();
+    const { open, realpath } = fs;
+    const calls: string[] = [];
+    t.mock.method(fs, "open", async (file: string, flags: number) => {
+      const handle = await open(file, flags);
+      calls.push("open");
+      const stat = handle.stat.bind(handle), close = handle.close.bind(handle);
+      t.mock.method(handle, "stat", async () => {
+        calls.push("stat");
+        const info = await stat();
+        if (stage === "stat") controller.abort();
+        return info;
+      });
+      t.mock.method(handle, "read", () => { calls.push("read"); throw new Error("unexpected read"); });
+      t.mock.method(handle, "close", () => { calls.push("close"); return close(); });
+      if (stage === "open") controller.abort();
+      return handle;
+    });
+    t.mock.method(fs, "realpath", async (file: string) => {
+      const resolved = await realpath(file);
+      if (calls.length) {
+        calls.push("realpath");
+        // Let openActivityFile finish its final check, then abort before its caller resumes.
+        queueMicrotask(() => queueMicrotask(() => controller.abort()));
+      }
+      return resolved;
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    const reader = new JsonlFileReader(root, "worker");
+    if (stage === "before-read") {
+      assert.deepEqual(await reader.readNewLines(controller.signal), []);
+      assert.equal(reader.lastRead, "error");
+    } else {
+      assert.equal(await reader.seekToEnd(controller.signal), "error");
+    }
+    assert.equal(controller.signal.aborted, true);
+    assert.deepEqual(calls, stage === "open" ? ["open", "close"] : stage === "stat"
+      ? ["open", "stat", "close"] : ["open", "stat", "realpath", "close"]);
+  });
+}
+
 test("incremental JSONL discards oversized lines through newline across chunks and polls", async t => {
   const { root, worker } = await fixture(t);
   const reader = new JsonlFileReader(root, "worker");
@@ -103,7 +150,69 @@ test("child board tool events redact inputs, outputs and failures at every lifec
   }
 });
 
-for (const failure of ["worker", "members"]) {
+function observeWorkers(t: TestContext, root: string) {
+  const events: ActivityObserverEvent[] = [];
+  const observer = createAntigravityActivityObserver({
+    sessionId: "s", nativeSessionId: "parent", cwd: root, history: "skip",
+    launch: { command: "agy", args: ["--app-data-dir", root], env: {} },
+    emit: event => events.push(event),
+  }, { enabled: () => true, pollIntervalMs: 60_000 })!;
+  t.after(() => observer.onClose());
+  return { events, poll: () => observer.onReady() };
+}
+
+test("a partial member list cannot retire a running worker", async t => {
+  const { root, swarm, worker } = await fixture(t);
+  const save = (role: string | null) => writeFile(path.join(swarm, "members.json"), JSON.stringify({ members: {
+    w: { conversation_id: "worker", phase: "working", role },
+    other: { conversation_id: "other", phase: "waiting" },
+  } }));
+  await save("author");
+  const { events, poll } = observeWorkers(t, root);
+  await poll();
+  await save(null);
+  const partial = await readSwarmMembersAndPlan(root, "parent");
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.members.map(m => m.name), ["other"]);
+  await poll();
+  await save("author");
+  await writeFile(worker, '{"type":"PLANNER_RESPONSE","content":"still-live"}\n');
+  await poll();
+  assert.equal(events.filter(e => e.type === "session.opened" && e.sessionId === "worker").length, 1);
+  assert.ok(!events.some(e => e.type === "session.closed"));
+  assert.match(JSON.stringify(events), /still-live/);
+});
+
+test("removing a worker with a persistent EOF error unblocks the replacement baseline", async t => {
+  const { root, swarm, worker } = await fixture(t);
+  const save = (id: string) => writeFile(path.join(swarm, "members.json"), JSON.stringify({
+    members: { w: { conversation_id: id, phase: "working" } },
+  }));
+  await mkdir(worker); // Not a regular file; every seek on this reader fails.
+  await save("worker");
+  const seek = t.mock.method(JsonlFileReader.prototype, "seekToEnd");
+  const reads = t.mock.method(JsonlFileReader.prototype, "readNewLines");
+  const { events, poll } = observeWorkers(t, root);
+  await poll();
+  assert.ok(seek.mock.callCount() > 0);
+  const retired = seek.mock.calls[0]!.this;
+  assert.equal(events.length, 0);
+  const next = defaultTranscriptPath(root, "replacement");
+  await mkdir(path.dirname(next), { recursive: true });
+  await writeFile(next, '{"type":"PLANNER_RESPONSE","content":"old-private"}\n');
+  await save("replacement");
+  seek.mock.resetCalls();
+  reads.mock.resetCalls();
+  await poll();
+  assert.ok(events.some(e => e.type === "session.opened" && e.sessionId === "replacement"));
+  await appendFile(next, '{"type":"PLANNER_RESPONSE","content":"new-live"}\n');
+  await poll();
+  assert.ok(![...seek.mock.calls, ...reads.mock.calls].some(call => call.this === retired));
+  assert.doesNotMatch(JSON.stringify(events), /old-private/);
+  assert.match(JSON.stringify(events), /new-live/);
+});
+
+for (const failure of ["worker", "members", "partial members"]) {
   test(`re-enable retries a failed ${failure} baseline silently before publishing`, async t => {
     const { root, swarm, worker } = await fixture(t);
     const members = path.join(swarm, "members.json");
@@ -127,13 +236,15 @@ for (const failure of ["worker", "members"]) {
         });
       } else {
         await rename(members, members + ".saved");
-        await writeFile(members, "{");
+        await writeFile(members, failure === "members" ? "{" : JSON.stringify({ members: {
+          w: { conversation_id: "worker", phase: "working", role: null },
+        } }));
       }
       observer.setEnabled(true);
       await observer.onReady();
       assert.deepEqual(events, []);
       blocked = false;
-      if (failure === "members") await rename(members + ".saved", members);
+      if (failure !== "worker") await rename(members + ".saved", members);
       const wait = async (text: string) => {
         for (let i = 0; i < 300 && !JSON.stringify(events).includes(text); i++) await sleep(10);
         assert.ok(JSON.stringify(events).includes(text), text);

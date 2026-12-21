@@ -30,21 +30,26 @@ export async function openActivityFile(file: ActivityFile, signal?: AbortSignal)
   if (!inSession(file)) throw new Error("Invalid activity path");
   signal?.throwIfAborted();
   if (!(await lstat(file.appDataDir)).isDirectory()) throw new Error("Invalid activity root");
+  signal?.throwIfAborted();
   const root = await realpath(file.appDataDir);
+  signal?.throwIfAborted();
   const parts = path.relative(file.appDataDir, file.filePath).split(path.sep);
   let target = root;
   for (const part of parts.slice(0, -1)) {
-    signal?.throwIfAborted();
     target = path.join(target, part);
     if (!(await lstat(target)).isDirectory()) throw new Error("Invalid activity directory");
+    signal?.throwIfAborted();
   }
   target = path.join(target, parts.at(-1)!);
   const before = await lstat(target);
+  signal?.throwIfAborted();
   if (!before.isFile() || (await realpath(target)) !== target) throw new Error("Invalid activity file");
   signal?.throwIfAborted();
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
+    signal?.throwIfAborted();
     const info = await handle.stat();
+    signal?.throwIfAborted();
     if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino ||
         (await realpath(target)) !== target) throw new Error("Activity file changed during open");
     signal?.throwIfAborted();
