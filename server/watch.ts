@@ -1,5 +1,6 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { Activity } from "./activity";
+import { BOARD_TOOLS } from "./board-tools";
 import { BackgroundTasks } from "./background-tasks";
 import { relayedSubagentToolCallId } from "./vendor";
 
@@ -99,9 +100,7 @@ const TRACKED_TITLES = new Set([
   "run_command",
   "invoke_subagent",
   "schedule",
-  "swarm",
-  "swarm_wait",
-  "post_message",
+  ...BOARD_TOOLS,
 ]);
 
 function isBareCompactPrompt(prompt: unknown): boolean {
@@ -192,6 +191,17 @@ export class Watch {
     if (!s || s.prompts.size !== 1) return undefined;
     return s.prompts.values().next().value;
   }
+  // Register the still-unanswered RPC before settling the predecessor. It has
+  // no SDK turn of its own, but remains visible to Stop and canContinue().
+  retainSteer(sessionId: string, fromId: Id, wireId: Id, now: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s?.prompts.has(fromId) || this.calls.has(wireId)) throw new Error("Lost pending steer");
+    this.calls.set(wireId, { method: "session/prompt", session: sessionId, at: now });
+    s.prompts.add(wireId);
+    const cancelAt = s.cancelPrompts.get(fromId);
+    if (cancelAt !== undefined) s.cancelPrompts.set(wireId, cancelAt);
+  }
+
   /** Transfer active prompt tracking across a native wire steer without ending the turn. */
   handoffPrompt(sessionId: string, fromId: Id, toId: Id, now: number): boolean {
     const s = this.sessions.get(sessionId);

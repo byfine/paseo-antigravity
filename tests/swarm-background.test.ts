@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AcpStreamMessage, AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
+import { NativeToolCards } from "../server/subagent-definitions";
 import { Watch } from "../server/watch.ts";
 import { BackgroundTasks } from "../server/background-tasks.ts";
 import { mapToolCall } from "../server/tool-calls.ts";
@@ -43,16 +44,37 @@ for (const extra of [
   });
 }
 
-for (const field of ["name", "title"]) {
-  test(`post_message identified by ${field} does not guard the turn after delivery`, () => {
-    const { w, tool } = harness();
-    tool({ [field]: "post_message", status: "in_progress", rawInput: { text: "hello" } }, 10);
-    assert.deepEqual(w.check(200), {});
-    tool({ status: "completed", rawOutput: "task id: quoted board text" }, 210);
-    assert.deepEqual(w.check(359), {});
-    assert.deepEqual(w.check(360), { stall: "turn" });
-  });
+for (const name of ["post_message", "read_board"]) {
+  for (const field of ["name", "title"]) {
+    test(`${name} identified by ${field} ignores quoted commands on sparse completion`, () => {
+      const { w, tool } = harness();
+      tool({ [field]: name, kind: "other", status: "in_progress", rawInput: { text: "hello" } }, 10);
+      assert.deepEqual(w.check(200), {});
+      tool({ status: "completed", title: "new title", rawOutput: "task id: quoted board text" }, 210);
+      assert.deepEqual(w.check(359), {});
+      assert.deepEqual(w.check(360), { stall: "turn" });
+    });
+  }
 }
+
+test("board identity is scoped to native session and distinct from direct and wrapped MCP", () => {
+  const cards = new NativeToolCards();
+  const map = (sessionId: string, update: object) => {
+    const result = cards.map({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
+      update: { sessionUpdate: "tool_call_update", toolCallId: "same", ...update } } } as AcpStreamMessage);
+    return JSON.stringify(result);
+  };
+  map("first", { title: "read_board" });
+  map("direct", { title: "read_board", name: "mcp_paseo_read_board" });
+  map("wrapped", { title: "read_board", name: "call_mcp_tool" });
+  map("structured", { title: "read_board", mcp: { server: "paseo", tool: "read_board" } });
+  const sparse = { title: "changed", rawOutput: "SECRET", status: "failed" };
+  assert.doesNotMatch(map("first", sparse), /SECRET/);
+  assert.doesNotMatch(map("first", { ...sparse, title: "mcp_paseo_other" }), /SECRET/);
+  for (const id of ["other", "direct", "wrapped", "structured"]) assert.match(map(id, sparse), /SECRET/);
+  cards.clear();
+  assert.match(map("first", sparse), /SECRET/);
+});
 
 for (const action of ["status", "models", "title", "kill", "model", undefined, 123]) {
   test(`swarm with non-add action never creates a background guard: ${String(action)}`, () => {
@@ -66,6 +88,18 @@ for (const action of ["status", "models", "title", "kill", "model", undefined, 1
     assert.deepEqual(w.check(160), { stall: "turn" });
   });
 }
+
+test("title-only board permissions protect sparse output from command detection", () => {
+  for (const title of ["read_board", "post_message"]) {
+    const { w, frame, tool } = harness();
+    frame("in", { id: "perm", method: "session/request_permission", params: {
+      sessionId: "s", toolCall: { toolCallId: "tool", title, kind: "other" },
+    } }, 10);
+    frame("out", { id: "perm", result: {} }, 20);
+    tool({ kind: "other", status: "completed", rawOutput: "task id: quoted" }, 30);
+    assert.deepEqual(w.check(180), { stall: "turn" });
+  }
+});
 
 test("swarm(action:add) in permission frame only and sparse title frames create turn guard", () => {
   const { w, frame } = harness();

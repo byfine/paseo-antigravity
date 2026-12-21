@@ -150,6 +150,7 @@ export interface WireSteerInbound {
   watchFrame?: AcpStreamMessage;
   synthetic?: AcpStreamMessage[];
   followUp?: WireSteerInbound;
+  retain?: { sessionId: string; predecessorId: Id; wireId: string };
 }
 
 interface PendingSteer {
@@ -162,6 +163,7 @@ interface PendingSteer {
   // Receipt expiry does not decide which RPC still owns the SDK turn.
   resolve?: (result: WireSteerResult) => void;
   stopping?: boolean;
+  draining?: boolean;
 }
 
 export const DEFAULT_STEER_TIMEOUT_MS = 5_000;
@@ -210,11 +212,12 @@ export class WireSteer {
   private ownerWireId?: Id;
   private seq = 0;
   private pending?: PendingSteer;
-  private ignoredIds = new Set<string>();
 
   constructor(private readonly handoff: (session: string, from: Id, to: Id, now: number) => boolean) {}
 
   get coreId() { return this.corePromptId; }
+
+  get draining() { return !!this.pending?.draining; }
 
   get trackingSteer() {
     return !!this.pending || this.ownerWireId !== this.corePromptId;
@@ -264,7 +267,7 @@ export class WireSteer {
       return;
     }
     if (m.method === "session/load" && sid) {
-      if (this.trackingSteer && this.sessionId === sid)
+      if (this.trackingSteer && (this.sessionId === sid || this.draining))
         return "Session reloaded during steer.";
       if (this.sessionId === sid) this.clearActive();
       return;
@@ -320,12 +323,15 @@ export class WireSteer {
     const id = typeof m.id === "string" || typeof m.id === "number" ? m.id : undefined;
     if (id === undefined)
       return { swallow: false, watchFrame: frame, coreFrame: frame };
-    if (typeof id === "string" && this.ignoredIds.delete(id))
-      return { swallow: true };
 
     const pending = this.pending;
     if (pending) {
       if (id === pending.wireId) {
+        if (!hasError(m) && typeof record(m.result).stopReason !== "string") return { swallow: true };
+        if (pending.draining) {
+          this.pending = undefined;
+          return { swallow: true, watchFrame: frame };
+        }
         if (hasError(m)) {
           this.pending = undefined;
           this.failReceipt(pending, safeSteerError(m.error));
@@ -335,7 +341,7 @@ export class WireSteer {
         pending.earlySteerFrame = frame;
         return { swallow: true };
       }
-      if (id === pending.predecessorId) {
+      if (!pending.draining && id === pending.predecessorId) {
         const stopReason = record(m.result).stopReason;
         if (!hasError(m) && stopReason === "end_turn") {
           if (!this.handoff(pending.sessionId, pending.predecessorId, pending.wireId, now))
@@ -351,12 +357,21 @@ export class WireSteer {
             result.followUp = this.settleOwner(pending.earlySteerFrame);
           return result;
         }
-        if (!pending.earlySteerFrame) this.ignoredIds.add(pending.wireId);
-        this.pending = undefined;
+        const result = this.settleOwner(frame);
+        if (pending.earlySteerFrame) {
+          this.pending = undefined;
+        } else {
+          // Settle the SDK owner once, but keep the written RPC until its own
+          // response. Never extend an existing reconciliation or Stop deadline.
+          pending.draining = true;
+          if (pending.resolve) pending.startedAt = now;
+          const { sessionId, predecessorId, wireId } = pending;
+          result.retain = { sessionId, predecessorId, wireId };
+        }
         this.failReceipt(pending, stopReason === "cancelled"
           ? "Active prompt was cancelled during steer."
           : "Active prompt failed during steer.");
-        return this.settleOwner(frame);
+        return result;
       }
     }
 
@@ -371,7 +386,6 @@ export class WireSteer {
       this.pending = undefined;
     }
     this.clearActive();
-    this.ignoredIds.clear();
   }
 
   private settleOwner(frame: AcpStreamMessage): WireSteerInbound {

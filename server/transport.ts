@@ -6,7 +6,7 @@ import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { Watch, defaults, type Limits, type StallWatchConfig } from "./watch";
 import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
-import { SubagentDefinitions } from "./subagent-definitions";
+import { NativeToolCards } from "./subagent-definitions";
 import { LoadBoundary } from "./load-boundary";
 import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-job";
 import { MetaToolCalls } from "./meta-tool-calls";
@@ -116,7 +116,7 @@ export function createTransport(
   const watch = new Watch(limits, stallConfig);
   const wireSteer = new WireSteer(watch.handoffPrompt.bind(watch));
   const toolResults = new ToolResultMapper();
-  const definitions = new SubagentDefinitions();
+  const nativeCards = new NativeToolCards();
   const metaToolCalls = new MetaToolCalls(context.mcpServerNames);
   // With a server such as `paseo_tool` the wire name does not say whose call it is, and
   // where Paseo has its own tool of that name a recorded call may well be that tool's.
@@ -181,7 +181,7 @@ export function createTransport(
       releaseBoundary?.();
       wireSteer.close(failure);
       toolResults.clear();
-      definitions.clear();
+      nativeCards.clear();
       metaToolCalls.clear();
       clearInterval(timer);
       clearTimeout(exitTimer);
@@ -211,6 +211,10 @@ export function createTransport(
     void close();
   };
   const applyInbound = (step: WireSteerInbound, now: number) => {
+    if (step.retain) {
+      const { sessionId, predecessorId, wireId } = step.retain;
+      watch.retainSteer(sessionId, predecessorId, wireId, now);
+    }
     if (step.watchFrame) watch.observe("in", step.watchFrame, now);
     if (!step.swallow && step.coreFrame)
       controller.enqueue(toolResults.map(step.coreFrame));
@@ -225,7 +229,7 @@ export function createTransport(
     const nativeSessionId = (wire as { params?: { sessionId?: unknown } }).params?.sessionId;
     const coerce = !metaToolsAmbiguous && context.metaTools === "proxy" && context.coerceToolArgs &&
       typeof nativeSessionId === "string" && !watch.replaying(nativeSessionId) ? context.coerceToolArgs : undefined;
-    const frame = definitions.map(metaToolCalls.map(wire, restoreMetaTool, coerce));
+    const frame = nativeCards.map(metaToolCalls.map(wire, restoreMetaTool, coerce));
     const now = clock();
     // A late response must not clear an expired Stop between watchdog ticks.
     if (wireSteer.trackingSteer) {
@@ -454,7 +458,7 @@ export function createTransport(
     if (stdout.readableEnded) void endOutput();
     else drainThenClose();
   });
-  const usable = () => !closed && !failure && !ending && !exitInfo;
+  const usable = () => !closed && !failure && !ending && !exitInfo && !wireSteer.draining;
   const canWireSteerNow = (nativeSessionId?: string): boolean => {
     if (!usable()) return false;
     const target = nativeSessionId ?? watch.turn?.nativeSessionId;

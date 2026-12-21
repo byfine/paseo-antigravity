@@ -4,6 +4,7 @@ import type {
 } from "@getpaseo/plugin/server/acp";
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import { boardDetail, BOARD_FAILURE, isBoardTool } from "./board-tools";
 import { definitionIdentity, publicDefinition } from "./subagent-definitions";
 
 // Optional on newer hosts; keep the minimum public SDK importable.
@@ -100,6 +101,14 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
     return mapMcpCall(call, mcp);
   }
   const identity = definitionIdentity(call.name, call.title, call.input);
+  const name = call.name ?? call.title;
+  if (identity !== "mcp" && isBoardTool(name)) {
+    // Neither SDK may fall back to a raw error, title or content block.
+    const failed = call.status === "failed";
+    return { id: call.id, name, title: name, status: call.status, input: null,
+      output: failed ? BOARD_FAILURE : null, locations: [],
+      detail: boardDetail(name, call.input, call.output, failed) };
+  }
   if (identity === "definition") {
     // Defense in depth for snapshots provided without our transport. Do not
     // spread an untrusted snapshot: errors and content can echo the prompt.
@@ -121,8 +130,6 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
       } };
     }
   }
-  const board = boardCard(call);
-  if (board) return board;
   const detail = mapNativeDetail(call);
   if (detail?.type === "plain_text") {
     // Both SDKs copy snapshot.output into failed rows, bypassing detail.
@@ -151,48 +158,6 @@ function botCard(label: string, ...sections: (string | undefined)[]): ProviderTo
   const text = sections.filter(Boolean).join("\n\n");
   return { type: "plain_text", icon: "bot", label: clipped(label, 120),
     ...(text ? { text: clipped(text, 4096) } : {}) };
-}
-
-const boardLabels = new Map([
-  ["swarm", "Swarm"], ["post_message", "Post message"],
-  ["read_board", "Read board"], ["swarm_wait", "Wait for board"],
-]);
-const boardActions = new Set(["add", "status", "models", "title", "kill", "model"]);
-const boardIdentifier = (value: unknown) =>
-  typeof value === "string" && /^[\p{L}\p{N}_.-]{1,64}$/u.test(value) ? value : undefined;
-
-function boardCard(call: AcpToolCallSnapshot): AcpToolCallSnapshot | undefined {
-  const name = call.name ?? call.title;
-  let label = boardLabels.get(name);
-  if (!label) return;
-  const args = call.input && typeof call.input === "object" && !Array.isArray(call.input) ? call.input : {};
-  const output = call.output && typeof call.output === "object" && !Array.isArray(call.output) ? call.output : {};
-  const lines: string[] = [];
-  if (name === "swarm") {
-    const action = typeof args.action === "string" && boardActions.has(args.action) ? args.action : undefined;
-    const worker = boardIdentifier(args.name);
-    if (action) lines.push(`Action: ${action}`);
-    if (worker) lines.push(`Name: ${worker}`);
-    if (action || worker) label += ": " + [action, worker].filter(Boolean).join(" ");
-    if (Array.isArray(output.members)) lines.push(`Members: ${output.members.length}`);
-  } else {
-    const channel = boardIdentifier(args.channel);
-    if (channel) lines.push(`Channel: ${channel}`);
-    if (name !== "post_message") {
-      const since = typeof args.since === "string" && /^\d{1,16}$/.test(args.since) ? Number(args.since) : args.since;
-      if (typeof since === "number" && Number.isSafeInteger(since) && since >= 0) lines.push(`Since: ${since}`);
-      if (name === "swarm_wait" && typeof args.mentions_only === "boolean")
-        lines.push(`Mentions only: ${args.mentions_only}`);
-      const messages = Array.isArray(call.output) ? call.output : output.messages;
-      if (Array.isArray(messages)) lines.push(`Messages: ${messages.length}`);
-    }
-  }
-  // Rebuild the presentation snapshot: both SDKs can use output directly
-  // as a failed row's error. Never copy board text, JSON, briefs or replies.
-  const failure = call.status === "failed" ? "Board operation failed." : null;
-  if (failure) lines.push(failure);
-  return { id: call.id, name, title: name, status: call.status, input: null,
-    output: failure, locations: [], detail: botCard(label, lines.join("\n")) };
 }
 
 function mapNativeDetail(

@@ -1,4 +1,8 @@
-import { open, stat } from "node:fs/promises";
+import {
+  inSession, isSafeSessionId, JsonlLines, openActivityFile, READ_CHUNK_BYTES, readFailure,
+  type ActivityFile, type ReadStatus,
+} from "./activity-file";
+export { isSafeSessionId } from "./activity-file";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,12 +13,11 @@ import type {
   ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import { boardDetail, isBoardTool } from "./board-tools";
 import { publicDefinition } from "./subagent-definitions";
 
 export type JsonValue = AcpToolCallSnapshot["input"];
 
-const READ_CHUNK_BYTES = 256 * 1024;
-const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_CARD_LABEL_LENGTH = 120;
 const MAX_CARD_TEXT_LENGTH = 4096;
 
@@ -174,10 +177,6 @@ export function omitToolCallPayload(
   });
 }
 
-export function isSafeSessionId(id: string): boolean {
-  return id.length > 0 && id !== "." && id !== ".." && !/[\\/]/.test(id) && !id.includes("\0");
-}
-
 function resolveGeminiDir(home: string, geminiDirFlag: string | undefined): string {
   if (!geminiDirFlag) return path.resolve(home, ".gemini");
   return path.isAbsolute(geminiDirFlag)
@@ -263,80 +262,70 @@ export function resolveChildTranscriptPath(
   appDataDir: string,
   childId: string,
   logAbsoluteUri?: string,
-): string {
-  const fromUri = fileUriToLocalPath(logAbsoluteUri);
-  if (fromUri && path.basename(fromUri) === "transcript.jsonl") {
-    return fromUri;
-  }
-  return defaultTranscriptPath(appDataDir, childId);
+): string | null {
+  if (!isSafeSessionId(childId)) return null;
+  if (logAbsoluteUri === undefined) return defaultTranscriptPath(appDataDir, childId);
+  // URL parsing normalizes dot segments, so reject them before conversion.
+  if (/(?:^|[\\/])(?:\.|%2e){1,2}(?:[\\/]|$)/i.test(logAbsoluteUri)) return null;
+  const filePath = fileUriToLocalPath(logAbsoluteUri);
+  return filePath && path.basename(filePath) === "transcript.jsonl" &&
+    inSession({ appDataDir, sessionId: childId, filePath }) ? filePath : null;
 }
 
 export class JsonlFileReader {
   private offset = 0;
-  private pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  private pending = new JsonlLines();
+  private readonly file: ActivityFile;
+  lastRead: ReadStatus = "missing";
 
-  constructor(private readonly filePath: string) {}
+  constructor(appDataDir: string, sessionId: string, filePath = defaultTranscriptPath(appDataDir, sessionId)) {
+    this.file = { appDataDir, sessionId, filePath };
+  }
 
-  async seekToEnd(): Promise<void> {
+  async seekToEnd(signal?: AbortSignal): Promise<ReadStatus> {
+    let handle;
     try {
-      const info = await stat(this.filePath);
-      this.offset = info.size;
-      this.pending = Buffer.alloc(0);
-    } catch {
-      // Missing transcript leaves offset at 0.
+      const opened = await openActivityFile(this.file, signal);
+      handle = opened.handle;
+      const size = opened.info.size;
+      const tail = Buffer.alloc(1);
+      if (size && !(await handle.read(tail, 0, 1, size - 1)).bytesRead) return "error";
+      this.offset = size;
+      this.pending = new JsonlLines(size > 0 && tail[0] !== 0x0a);
+      return "ok";
+    } catch (error) {
+      return readFailure(error);
+    } finally {
+      await handle?.close();
     }
   }
 
   async readNewLines(signal?: AbortSignal): Promise<string[]> {
-    if (signal?.aborted) return [];
+    const lines: string[] = [];
     let handle;
     try {
-      handle = await open(this.filePath, "r");
-    } catch {
-      return [];
-    }
-    const lines: string[] = [];
-    try {
-      if (signal?.aborted) return [];
-      const info = await handle.stat();
-      if (info.size < this.offset) {
+      const opened = await openActivityFile(this.file, signal);
+      handle = opened.handle;
+      const limit = opened.info.size;
+      if (limit < this.offset) {
         this.offset = 0;
-        this.pending = Buffer.alloc(0);
+        this.pending = new JsonlLines();
       }
-      const limit = info.size;
-      if (limit <= this.offset) return lines;
-
       while (!signal?.aborted && this.offset < limit) {
         const chunkSize = Math.min(READ_CHUNK_BYTES, limit - this.offset);
         const buffer = Buffer.allocUnsafe(chunkSize);
         const { bytesRead } = await handle.read(buffer, 0, chunkSize, this.offset);
-        if (bytesRead <= 0) break;
+        if (!bytesRead) throw new Error("Transcript truncated during read");
         this.offset += bytesRead;
-
-        const combined =
-          this.pending.length > 0
-            ? Buffer.concat([this.pending, buffer.subarray(0, bytesRead)])
-            : buffer.subarray(0, bytesRead);
-        const lastNewline = combined.lastIndexOf(0x0a);
-        if (lastNewline < 0) {
-          this.pending = combined.length > MAX_LINE_BYTES ? Buffer.alloc(0) : Buffer.from(combined);
-          continue;
-        }
-        this.pending = Buffer.from(combined.subarray(lastNewline + 1));
-        if (this.pending.length > MAX_LINE_BYTES) {
-          this.pending = Buffer.alloc(0);
-        }
-        for (const line of combined.subarray(0, lastNewline).toString("utf8").split("\n")) {
-          const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
-          if (trimmed.length > 0) lines.push(trimmed);
-        }
+        this.pending.push(buffer.subarray(0, bytesRead), line => lines.push(line));
       }
-      return lines;
-    } catch {
-      return lines;
+      this.lastRead = "ok";
+    } catch (error) {
+      this.lastRead = readFailure(error);
     } finally {
-      await handle.close();
+      await handle?.close();
     }
+    return lines;
   }
 }
 
@@ -588,17 +577,12 @@ function readLineLimit(offset: number | undefined, end: number | undefined): num
   return offset !== undefined && end !== undefined && end >= offset ? end - offset + 1 : undefined;
 }
 
-function mapObjectArgs(input: JsonValue): Record<string, unknown> {
-  return typeof input === "object" && input !== null && !Array.isArray(input)
-    ? (input as Record<string, unknown>)
-    : {};
-}
-
 export function mapTranscriptToolDetail(
   name: string,
   input: JsonValue,
   outputText?: string,
 ): ProviderToolCallDetail {
+  if (isBoardTool(name)) return boardDetail(name, input);
   if (name === "define_subagent") {
     // Always redact SystemPrompt and raw output/echoes on child transcripts.
     const safe = publicDefinition(input);
@@ -655,41 +639,6 @@ function mapTranscriptDetail(
         .filter(Boolean)
         .join("\n");
       return botDetail(`${parsed?.action ?? "Manage subagents"}${count}`, header, out);
-    }
-    case "swarm": {
-      const args = mapObjectArgs(input);
-      const action = boundedField(args.action, 64);
-      const workerName = boundedField(args.name, 64);
-      const label = action ? `Swarm: ${action}${workerName ? ` ${workerName}` : ""}` : "Swarm";
-      const header = [
-        action && `Action: ${action}`,
-        workerName && `Name: ${workerName}`,
-        boundedField(args.workspace, 64) && `Workspace: ${boundedField(args.workspace, 64)}`,
-        boundedField(args.model, 120) && `Model: ${boundedField(args.model, 120)}`,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      return botDetail(label, header, boundedField(args.brief), boundedField(outputText));
-    }
-    case "post_message": {
-      const args = mapObjectArgs(input);
-      return botDetail("Post message", boundedField(args.text), boundedField(outputText));
-    }
-    case "read_board": {
-      const args = mapObjectArgs(input);
-      const since =
-        typeof args.since === "number" && Number.isFinite(args.since) ? `Since: ${args.since}` : undefined;
-      return botDetail("Read board", since, boundedField(outputText));
-    }
-    case "swarm_wait": {
-      const args = mapObjectArgs(input);
-      const header = [
-        typeof args.since === "number" && Number.isFinite(args.since) ? `Since: ${args.since}` : undefined,
-        typeof args.mentions_only === "boolean" ? `Mentions only: ${args.mentions_only}` : undefined,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      return botDetail("Wait for board", header, boundedField(outputText));
     }
     case "run_command": {
       const parsed = shellInputSchema.safeParse(input).data;

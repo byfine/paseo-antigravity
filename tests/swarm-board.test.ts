@@ -399,6 +399,107 @@ for (const stage of ["refresh", "readState"]) {
   });
 }
 
+for (const stage of ["refresh", "read"]) {
+  test(`off/on during ${stage} aborts the old generation and discards its target, cache and result`, async t => {
+    const registry = new SessionRegistry();
+    for (const id of ["old", "new"]) registry.register(id, {
+      providerId, nativeSessionId: id, cwd: "/", appDataDir: "/dir",
+    });
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    let enabled = true;
+    let change!: () => void;
+    let unsubscribed = false;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let waiting = false;
+    let oldSignal: AbortSignal | undefined;
+    let freshCache: unknown;
+    let refreshes = 0;
+    const ids: string[] = [];
+    const handler = createSwarmWatchHandler({
+      registry, isEnabled: () => enabled, pollIntervalMs: 10,
+      onEnabledChange: listener => { change = listener; return () => { unsubscribed = true; }; },
+      readState: async (_dir, id, options) => {
+        ids.push(id);
+        if (id === "old") {
+          oldSignal = options!.signal;
+          if (ids.length === 1) {
+            Object.assign(options!.cache!, { old: true });
+            return snapshot;
+          }
+          waiting = true;
+          await blocked;
+          return { ...snapshot, title: "STALE" };
+        }
+        freshCache ??= options!.cache;
+        return snapshot;
+      },
+    });
+    const running = handler({ agentId: "a" }, fakeContext(async () => {
+      if (++refreshes === 1) {
+        if (stage === "refresh") {
+          waiting = true;
+          await blocked;
+        }
+        return { provider: providerId, runtimeInfo: { sessionId: "old" } };
+      }
+      return { provider: providerId, runtimeInfo: { sessionId: "new" } };
+    }, events, controller.signal));
+    t.after(async () => { release(); controller.abort(); await running; });
+    await waitFor(() => waiting);
+    enabled = false;
+    change();
+    if (stage === "read") assert.equal(oldSignal?.aborted, true);
+    enabled = true;
+    change();
+    // No need to wait for an uncooperative reader/host to finish first.
+    await waitFor(() => ids.includes("new"));
+    release();
+    await sleep(30);
+    controller.abort();
+    await running;
+    assert.equal(unsubscribed, true);
+    assert.deepEqual(freshCache, {});
+    if (stage === "refresh") assert.ok(!ids.includes("old"));
+    assert.deepEqual(events, Array(stage === "read" ? 2 : 1).fill({ status: "active", snapshot }));
+  });
+}
+
+for (const replace of [false, true]) {
+  test(`registry revision during target resolution forces a fresh lookup (replace=${replace})`, async () => {
+    const registry = new SessionRegistry();
+    registry.setDefaultAppDataDir(providerId, "/default");
+    registry.register("live", { providerId, nativeSessionId: "old", cwd: "/", appDataDir: "/default" });
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    const reads: string[] = [];
+    let refreshes = 0;
+    const handler = createSwarmWatchHandler({
+      registry, isEnabled: () => true, pollIntervalMs: 1000,
+      readState: async (_dir, id) => { reads.push(id); return snapshot; },
+    });
+    const running = handler({ agentId: "a" }, fakeContext(async () => {
+      if (++refreshes === 1) {
+        registry.unregister("live");
+        if (replace) registry.register("replacement", {
+          providerId, nativeSessionId: "new", cwd: "/", appDataDir: "/default",
+        });
+        // The stale host reply can still resolve via default persistence.
+        return { provider: providerId, runtimeInfo: { sessionId: "live" },
+          persistence: { sessionId: 'plugin:{"data":{"sessionId":"old"}}' } };
+      }
+      return replace ? { provider: providerId, runtimeInfo: { sessionId: "replacement" } } : null;
+    }, events, controller.signal));
+    await waitFor(() => events.length > 0);
+    controller.abort();
+    await running;
+    assert.equal(refreshes, 2);
+    assert.deepEqual(reads, replace ? ["new"] : []);
+    assert.equal(events[0]?.status, replace ? "active" : "inactive");
+  });
+}
+
 test("mismatched provider and unobservable sessions cannot fall back to local persistence", async () => {
   const registry = new SessionRegistry();
   registry.setDefaultAppDataDir(providerId, "/default");

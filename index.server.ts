@@ -34,6 +34,7 @@ export default function contribute(server: PluginServerContext) {
       createSwarmWatchHandler({
         registry: sessionRegistry,
         isEnabled: () => localActivityStore.get().enabled,
+        onEnabledChange: listener => localActivityStore.onChange(listener),
       }),
     );
   }

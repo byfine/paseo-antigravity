@@ -62,6 +62,20 @@ function waitForNextPoll(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+// Host refresh() has no AbortSignal parameter. Retire its result immediately
+// on a switch, even if the host (or a filesystem operation) is still waiting.
+async function untilAborted<T>(signal: AbortSignal, task: Promise<T>): Promise<T | undefined> {
+  let cancel!: () => void;
+  const aborted = new Promise<undefined>(resolve => { cancel = () => resolve(undefined); });
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    return await Promise.race([task, aborted]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 interface ResolvedSwarmTarget {
   nativeSessionId: string;
   appDataDir: string;
@@ -76,6 +90,7 @@ type TargetResolution =
 export interface SwarmWatchHandlerDeps {
   registry: SessionRegistry;
   isEnabled: () => boolean;
+  onEnabledChange?: (listener: () => void) => () => void;
   pollIntervalMs?: number;
   foreignPollIntervalMs?: number;
   targetRefreshIntervalMs?: number;
@@ -92,15 +107,37 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
     input: { agentId: string },
     context: PluginSubscriptionContext<SwarmWatchEvent>,
   ): Promise<void> => {
+    let generation = 0;
+    let controller = new AbortController();
+    let signal = AbortSignal.any([context.signal, controller.signal]);
+    let target: ResolvedSwarmTarget | null = null;
+    let lastResolvedAt = 0;
+    let revision = deps.registry.revision;
+    let cache = {};
+    let hasSnapshot = false;
     let lastSerialized: string | undefined;
+    const reset = () => {
+      target = null;
+      lastResolvedAt = 0;
+      cache = {};
+      hasSnapshot = false;
+      lastSerialized = undefined;
+    };
+    const unsubscribe = deps.onEnabledChange?.(() => {
+      generation++;
+      controller.abort();
+      reset();
+      controller = new AbortController();
+      signal = AbortSignal.any([context.signal, controller.signal]);
+    });
 
-    const pushIfChanged = async (event: SwarmWatchEvent): Promise<void> => {
-      if (context.signal.aborted) return;
+    const pushIfChanged = async (event: SwarmWatchEvent, current: () => boolean): Promise<void> => {
+      if (!current()) return;
       const serialized = JSON.stringify(event);
       if (serialized === lastSerialized) return;
       try {
         await context.push(event);
-        lastSerialized = serialized;
+        if (current()) lastSerialized = serialized;
       } catch {
         // Subscription may close concurrently while pushing.
       }
@@ -143,77 +180,71 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       return { kind: "target", target: { nativeSessionId, appDataDir } };
     };
 
-    let target: ResolvedSwarmTarget | null = null;
-    let lastResolvedAt = 0;
-    let revision = deps.registry.revision;
-    let cache = {};
-    let hasSnapshot = false;
-    while (!context.signal.aborted) {
-      if (!deps.isEnabled()) {
-        target = null;
-        lastResolvedAt = 0;
-        cache = {};
-        hasSnapshot = false;
-        await pushIfChanged({ status: "disabled" });
-        await waitForNextPoll(pollIntervalMs, context.signal);
-        continue;
-      }
-
-      if (!target || revision !== deps.registry.revision || Date.now() - lastResolvedAt >= targetRefreshIntervalMs) {
-        const resolved = await resolveTarget();
-        if (context.signal.aborted) return;
-        if (!deps.isEnabled()) continue;
-        if (revision !== deps.registry.revision) target = null;
-        revision = deps.registry.revision;
-        lastResolvedAt = Date.now();
-        if (resolved.kind === "target") {
-          if (target?.appDataDir !== resolved.target.appDataDir ||
-              target.nativeSessionId !== resolved.target.nativeSessionId) {
-            cache = {};
-            hasSnapshot = false;
-          }
-          target = resolved.target;
-        } else if (resolved.kind === "foreign") {
-          target = null;
-          await pushIfChanged({ status: "inactive" });
-          await waitForNextPoll(foreignPollIntervalMs, context.signal);
-          continue;
-        } else if (resolved.kind === "missing") {
-          target = null;
-          await pushIfChanged({ status: "inactive" });
-          await waitForNextPoll(pollIntervalMs, context.signal);
-          continue;
-        } else if (!target) {
-          await pushIfChanged({ status: "inactive" });
-          await waitForNextPoll(pollIntervalMs, context.signal);
+    try {
+      while (!context.signal.aborted) {
+        const gen = generation;
+        const rev = deps.registry.revision;
+        const enabled = deps.isEnabled();
+        const activeSignal = signal;
+        const current = () => gen === generation && !activeSignal.aborted &&
+          rev === deps.registry.revision && enabled === deps.isEnabled();
+        if (rev !== revision) {
+          reset();
+          revision = rev;
+        }
+        if (!enabled) {
+          if (target) reset();
+          await pushIfChanged({ status: "disabled" }, current);
+          await waitForNextPoll(pollIntervalMs, activeSignal);
           continue;
         }
-      }
 
-      if (!deps.isEnabled()) continue;
-      let snapshot;
-      try {
-        snapshot = await readState(target.appDataDir, target.nativeSessionId, {
-          strict: true, signal: context.signal, isEnabled: deps.isEnabled, cache,
-        });
-      } catch (error) {
+        if (!target || Date.now() - lastResolvedAt >= targetRefreshIntervalMs) {
+          const resolved = await untilAborted(activeSignal, resolveTarget());
+          // Never stamp a result from an older registry with the new revision.
+          if (!resolved || !current()) continue;
+          lastResolvedAt = Date.now();
+          if (resolved.kind === "target") {
+            if (target?.appDataDir !== resolved.target.appDataDir ||
+                target.nativeSessionId !== resolved.target.nativeSessionId) {
+              cache = {};
+              hasSnapshot = false;
+            }
+            target = resolved.target;
+          } else if (resolved.kind !== "error" || !target) {
+            target = null;
+            cache = {};
+            hasSnapshot = false;
+            await pushIfChanged({ status: "inactive" }, current);
+            await waitForNextPoll(resolved.kind === "foreign" ? foreignPollIntervalMs : pollIntervalMs, activeSignal);
+            continue;
+          }
+        }
+
+        if (!current()) continue;
+        // Stage cache changes privately. Even a non-cooperative delayed read
+        // cannot change the next generation's cache or snapshot deduplication.
+        const staged = { ...cache };
+        let snapshot;
+        try {
+          snapshot = await untilAborted(activeSignal, readState(target.appDataDir, target.nativeSessionId, {
+            strict: true, signal: activeSignal, isEnabled: current, cache: staged,
+          }));
+        } catch (error) {
+          snapshot = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? null : undefined;
+        }
+        if (!current()) continue;
+        if (snapshot !== undefined) cache = staged;
         // A transient failure is not evidence that the board disappeared.
-        snapshot = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? null : undefined;
+        if (snapshot !== undefined || !hasSnapshot) {
+          hasSnapshot = !!snapshot;
+          await pushIfChanged(snapshot ? { status: "active", snapshot } : { status: "inactive" }, current);
+        }
+        await waitForNextPoll(pollIntervalMs, activeSignal);
       }
-      if (context.signal.aborted) return;
-      if (!deps.isEnabled() || revision !== deps.registry.revision) continue;
-      if (snapshot === undefined && hasSnapshot) {
-        await waitForNextPoll(pollIntervalMs, context.signal);
-        continue;
-      }
-      hasSnapshot = !!snapshot;
-      if (!snapshot) {
-        await pushIfChanged({ status: "inactive" });
-      } else {
-        await pushIfChanged({ status: "active", snapshot });
-      }
-      await waitForNextPoll(pollIntervalMs, context.signal);
+    } finally {
+      unsubscribe?.();
+      controller.abort();
     }
-    return undefined;
   };
 }

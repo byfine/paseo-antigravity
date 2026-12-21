@@ -77,6 +77,10 @@ rl.on('line', (line) => {
       }, 100);
       return;
     }
+    if (mode === 'no-reply') {
+      send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'refusal' } });
+      return;
+    }
     if (mode === 'pred-cancelled') {
       const prev = activePromptId;
       send({ jsonrpc: '2.0', id: prev, result: { stopReason: 'cancelled' } });
@@ -108,6 +112,14 @@ rl.on('line', (line) => {
     return;
   }
   if (m.method === 'session/cancel') {
+    if (mode.startsWith('stop-pred-') && activePromptId !== null) {
+      const reason = mode.slice('stop-pred-'.length);
+      const reply = reason === 'error' ? { error: { code: -32002, message: 'failed' } }
+        : { result: { stopReason: reason } };
+      send({ jsonrpc: '2.0', id: activePromptId, ...reply });
+      activePromptId = null;
+      return;
+    }
     if (mode !== 'hang-cancel' && activePromptId !== null) {
       send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'cancelled' } });
       activePromptId = null;
@@ -430,6 +442,62 @@ for (const [mode, expected] of [
     }
   });
 }
+
+for (const mode of ["stop-pred-cancelled", "stop-pred-error", "stop-pred-max_tokens", "no-reply"]) {
+  test(`unanswered steer after ${mode} blocks reuse until transport deadline`, { timeout: 12000 }, async t => {
+    const transport = makeCli(mode, { startup: 5000, cancel: 300 });
+    t.after(() => transport.close());
+    const writer = transport.stream.writable.getWriter();
+    const reader = transport.stream.readable.getReader();
+    const watch = transport.watch;
+    watch.startTurn("first");
+    await writer.write({ jsonrpc: "2.0", id: 42, method: "session/prompt", params: { sessionId: "s" } });
+    await readNext(reader);
+    const receipt = transport.steerPrompt("s", []);
+    await Promise.resolve();
+    const stopping = mode !== "no-reply";
+    if (stopping) {
+      await writer.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s" } });
+    }
+    assert.equal((await receipt).ok, false);
+    assert.equal((await readNext(reader)).id, 42);
+    watch.endTurn("first", "failed");
+    assert.equal(watch.canContinue(), false);
+    assert.equal(transport.usable, false);
+    assert.equal(transport.canWireSteer("s"), false);
+    assert.equal((await transport.steerPrompt("s", [])).ok, false);
+    assert.equal(watch.check(Date.now()).stall, undefined);
+    await assert.rejects(reader.read(), stopping ? /cancel request/ : /confirm steer ownership/);
+    await transport.finished;
+  });
+}
+
+test("a draining steer keeps the original Stop and reconciliation deadlines", () => {
+  const watch = new Watch({ startup: 5000, cancel: 100 });
+  const ws = new WireSteer(() => assert.fail());
+  const prompt = { jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage;
+  const stop = { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s" } } as AcpStreamMessage;
+  watch.observe("out", prompt, 0);
+  ws.observeOutbound(prompt);
+  const steer = ws.begin("s", []);
+  assert.ok(steer.ok);
+  ws.observeOutbound(stop);
+  watch.observe("out", stop, 10);
+  const result = ws.inbound({ jsonrpc: "2.0", id: 1, result: { stopReason: "cancelled" } }, 90);
+  assert.equal(result.retain?.wireId, steer.wireId);
+  watch.retainSteer("s", 1, steer.wireId, 90);
+  watch.observe("in", result.watchFrame!, 90);
+  assert.equal(watch.cancelFailure(109), undefined);
+  assert.match(watch.cancelFailure(110)!, /cancel request/);
+  assert.match(ws.observeOutbound(prompt)!, /Superseded/);
+  assert.ok(ws.inbound({ jsonrpc: "2.0", id: steer.wireId, result: {} }).swallow);
+  assert.equal(ws.draining, true);
+  const late = ws.inbound({ jsonrpc: "2.0", id: steer.wireId, result: { stopReason: "cancelled" } });
+  assert.ok(late.swallow);
+  watch.observe("in", late.watchFrame!, 100);
+  assert.equal(watch.canContinue(), true);
+  assert.equal(ws.trackingSteer, false);
+});
 
 test("cancel race during pending steer cancels steer and tracks ownerWireId in Stop deadline", async () => {
   const t = makeCli("happy", { startup: 5000, cancel: 80 });

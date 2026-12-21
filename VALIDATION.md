@@ -2,15 +2,15 @@
 
 ## Integration checks: native steer, local activity and Swarm Board
 
-- Both SDK suites (`0.17.3` and `0.22.0`) use mock ACP processes and temporary local files. The wire-steer tests cover negotiated capabilities, single-prompt ownership, ordered handoff, timeouts, Stop and SDK fallback. Only live `swarm(action:add)` and `swarm_wait` establish board-related background guards; tool cards redact board content independently of monitoring.
-- `local-activity` defaults off. Its only file access is read-only observation of plugin-owned local sessions and their children (`transcript.jsonl` and `.system_generated/swarm/`). Tests cover merged session environments, early replay correlation, final `sub_agent` cards with `detail.childSessionId`, child-before-parent close, worker removal, hot cancellation and restart from current state/EOF without replaying missed entries. No private session database, credential access or subagent rerouting is required.
-- Subscription tests cover provider and directory isolation, wrapped/remote exclusions, disabling during refresh or reads, retry after push failure, transient read errors, oversized lines, byte/post truncation and unchanged-board caching. The React harness checks Swarm Board and composer pill isolation across hosts, workspaces and agents, disconnection, and preview-only navigation without a panel API.
+- Both SDK suites (`0.17.3` and `0.22.0`) use mock ACP processes and temporary local files. The wire-steer tests cover negotiated capabilities, single-prompt ownership, ordered handoff, timeouts, Stop, SDK fallback and bounded tracking of unanswered steer RPCs after abnormal predecessor termination. Only live `swarm(action:add)` and `swarm_wait` establish board-related background guards. Parent and child cards, sparse updates and native board approval inputs redact board content independently of monitoring.
+- `local-activity` defaults off. Its only file access is read-only observation of plugin-owned local sessions and their children (`transcript.jsonl` and `.system_generated/swarm/`). Tests cover merged session environments, early replay correlation, final `sub_agent` cards with `detail.childSessionId`, child-before-parent close, worker removal, out-of-session URIs, symlinks, non-regular files, oversized JSONL across polls, hot cancellation and silent EOF baseline retries after transient member or worker read failures. No private session database, credential access or subagent rerouting is required.
+- Subscription tests cover provider and directory isolation, wrapped/remote exclusions, rapid disable/re-enable during refresh or reads, registry replacement or removal during resolution, retry after push failure, transient read errors, oversized lines, byte/post truncation and unchanged-board caching. The React harness checks Swarm Board and composer pill isolation across hosts, workspaces and agents, disconnection, and preview-only navigation without a panel API.
 - Local checks passed: `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `git diff --check`. Each suite skipped 10 Windows-only tests. These are not live-account, desktop/mobile UI or Windows validation.
 
 | SDK | Passed | Failed | Lines | Branches | Functions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0.17.3 | 1017 | 0 | 98.94% | 93.75% | 95.71% |
-| 0.22.0 | 1059 | 0 | 99.00% | 93.81% | 96.09% |
+| 0.17.3 | 1038 | 0 | 98.90% | 93.92% | 96.06% |
+| 0.22.0 | 1080 | 0 | 98.96% | 94.01% | 96.31% |
 
 ## 0.14.0 release: Paseo 0.22.0 ACP parity, blocked-turn diagnostics (#22), and native todo / subagent cards
 

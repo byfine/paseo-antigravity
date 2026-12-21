@@ -1,3 +1,5 @@
+import { isBoardTool, type BoardTool } from "./board-tools";
+
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
@@ -27,6 +29,7 @@ interface Guard {
  */
 export class BackgroundTasks {
   private pending = new Map<string, Guard>();
+  private boardTools = new Map<string, BoardTool>();
   // Retain identities, never payloads, to prevent late launcher echoes from
   // resurrecting a scope already released at a safe turn boundary/process exit.
   private released = new Set<string>();
@@ -68,6 +71,12 @@ export class BackgroundTasks {
     toolKind?: string,
   ) {
     if (this.released.has(id)) return;
+    // Board prose is never command-launch evidence, even for kind "other".
+    // Permission-only names must survive even when Watch has no running row.
+    if (update.mcp) name = "mcp";
+    name ??= this.boardTools.get(id) ?? (isBoardTool(update.title) ? update.title : undefined);
+    if (isBoardTool(name)) this.boardTools.set(id, name);
+    if (name === "read_board" || name === "post_message") return;
     const input = record(update.rawInput), old = this.pending.get(id);
     // Only shell/command tools (or unnamed non-file/search tools) can launch a
     // background task via output prose. File reads/edits/MCP outputs may quote

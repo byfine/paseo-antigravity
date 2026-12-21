@@ -28,6 +28,26 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
   if (m.method !== "session/prompt") return;
   const toolCallId = m.params.prompt[0].text;
   const call = {toolCallId, status:"pending", rawInput:input};
+  if (toolCallId === "board") {
+    for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
+      for (const status of ["completed", "failed", "canceled"]) {
+        const id = name + "-" + status;
+        update({sessionUpdate:"tool_call", toolCallId:id, title:name, status:"in_progress",
+          rawInput:{action:"add", brief:echo, text:echo}, rawOutput:echo});
+        update({sessionUpdate:"tool_call_update", toolCallId:id, title:echo,
+          status:status === "canceled" ? "in_progress" : status,
+          rawOutput:echo, content:[{type:"content", content:{type:"text", text:echo}}]});
+      }
+    }
+    return reply({stopReason:"cancelled"});
+  }
+  if (toolCallId === "permission-board") {
+    pending = m.id;
+    approved = toolCallId;
+    return send({id:"approve", method:"session/request_permission", params:{sessionId:"native",
+      toolCall:{...call, title:"post_message", rawInput:{channel:"team", text:echo}, rawOutput:echo},
+      options:[{optionId:"yes", name:"Allow", kind:"allow_once"}]}});
+  }
   if (toolCallId.startsWith("permission")) {
     pending = m.id;
     approved = toolCallId;
@@ -52,8 +72,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
   reply({stopReason:"end_turn"});
 });`;
 
-for (const action of ["permission", "permission-title", "title", "sparse", "mcp"])
-test(`definition privacy across all SDK events: ${action}`, {timeout: 10000}, async t => {
+for (const action of ["permission", "permission-title", "title", "sparse", "mcp", "board", "permission-board"])
+test(`native tool privacy across all SDK events: ${action}`, {timeout: 10000}, async t => {
   const c = await provider({checkVersion: async () => "1.6.0"}).connect({
     versions: [1], capabilities: ["prompt.message", "permission"],
     launch: {command: process.execPath, args: ["-e", fixture], env: {}},
@@ -80,7 +100,7 @@ test(`definition privacy across all SDK events: ${action}`, {timeout: 10000}, as
     await c.send({type:"session.permission", sessionId:"s", permissionId:approval.request.id,
       response:{behavior:"allow", selectedActionId:"yes"}});
   }
-  await wait(e => e.type === "session.turn" && e.state === "completed");
+  await wait(e => e.type === "session.turn" && e.state === (action === "board" ? "canceled" : "completed"));
   const items = events.flatMap(e => e.type === "timeline.item" && e.item.type === "tool_call" ? [e.item] : []);
   if (action === "mcp") {
     const completed = items.filter(item => item.status === "completed");
@@ -94,6 +114,20 @@ test(`definition privacy across all SDK events: ${action}`, {timeout: 10000}, as
   }
   for (const event of events)
     assert.ok(!/SystemPrompt|PRIVATE_DEFINITION/.test(JSON.stringify(event)), "definition leaked in " + event.type);
+  if (action === "board") {
+    for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
+      for (const status of ["running", "completed", "failed", "canceled"]) {
+        assert.ok(items.some(item => item.name === name && item.status === status), name + ":" + status);
+      }
+    }
+    return;
+  }
+  if (action === "permission-board") {
+    const approval = events.find(e => e.type === "session.permission");
+    assert.deepEqual(approval?.request.input, {channel:"team"});
+    assert.equal(items.at(-1)?.status, "failed");
+    return;
+  }
   if (action.startsWith("permission")) {
     const approval = events.find(e => e.type === "session.permission");
     assert.deepEqual(approval?.request.input, {Name:"Reviewer", Description:"Review changes"});

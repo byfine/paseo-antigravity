@@ -130,13 +130,15 @@ test("resolveAntigravityAppDataDir handles flags, env, and remote agent", () => 
   assert.equal(isSafeSessionId("a\0b"), false);
   assert.equal(fileUriToLocalPath("https://example.com/a"), null);
   assert.equal(fileUriToLocalPath("not-a-uri"), null);
-  assert.equal(
-    resolveChildTranscriptPath(base, "c1", "file:///tmp/other.txt"),
-    path.join(base, "brain", "c1", ".system_generated", "logs", "transcript.jsonl"),
-  );
-  const customPath = path.resolve(base, "custom", "transcript.jsonl");
-  const customUri = pathToFileURL(customPath).toString();
-  assert.equal(resolveChildTranscriptPath(base, "c1", customUri), customPath);
+  const customPath = path.resolve(base, "brain", "c1", "custom", "transcript.jsonl");
+  const uri = pathToFileURL(customPath).href;
+  assert.equal(resolveChildTranscriptPath(base, "c1", uri), customPath);
+  assert.equal(resolveChildTranscriptPath(base, "c1"), transcriptFile(base, "c1"));
+  for (const invalid of [
+    "file:///tmp/other.txt", "file:///tmp/transcript.jsonl", uri.replace("/c1/", "/c2/"),
+    uri.replace("custom", "%2e%2e/c1"), pathToFileURL(path.join(base, "transcript.jsonl")).href,
+  ]) assert.equal(resolveChildTranscriptPath(base, "c1", invalid), null);
+  assert.equal(resolveChildTranscriptPath(base, "../c1"), null);
 });
 
 test("transcript parser helpers decode truncated JSON, tool cards, and timestamps", async () => {
@@ -315,14 +317,14 @@ test("transcript parser helpers decode truncated JSON, tool cards, and timestamp
   assert.equal(isIdleFollowUpStep({ type: "SYSTEM_MESSAGE", content: "sender=system" }, 10, false), false);
   assert.equal(isIdleFollowUpStep({ type: "SYSTEM_MESSAGE", content: "sender=root" }, null, false), false);
 
-  const missingReader = new JsonlFileReader(path.join(TMP_ROOT, "does-not-exist.jsonl"));
-  await missingReader.seekToEnd();
+  const missingReader = new JsonlFileReader(TMP_ROOT, "missing");
+  assert.equal(await missingReader.seekToEnd(), "missing");
   assert.deepEqual(await missingReader.readNewLines(), []);
   // JsonlFileReader truncation & partial line handling
-  const file = path.join(TMP_ROOT, "reader.jsonl");
-  await mkdir(TMP_ROOT, { recursive: true });
+  const file = transcriptFile(TMP_ROOT, "reader");
+  await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, '{"a":1}\r\n{"b":2', "utf8");
-  const reader = new JsonlFileReader(file);
+  const reader = new JsonlFileReader(TMP_ROOT, "reader");
   assert.deepEqual(await reader.readNewLines(), ['{"a":1}']);
   await appendFile(file, "}\n", "utf8");
   assert.deepEqual(await reader.readNewLines(), ['{"b":2}']);
@@ -794,6 +796,8 @@ for (const restart of [false, true]) {
     obs.setEnabled(false);
     if (restart) {
       await writeJsonl(root, []);
+      await writeSwarmJson(swarmFile(ws.appDataDir, "parent", "members.json"), { members: {} });
+      await writeSwarmJson(swarmFile(ws.appDataDir, "parent", "plan.json"), {});
       obs.setEnabled(true);
       await obs.onReady();
     }
@@ -1668,12 +1672,12 @@ test("syncSwarmMembers propagates worktree workspace as cwd and updates hidden w
 
 test("readSwarmMembersAndPlan parses phases, desired_state, wake_mode, workspace, and rejects unsafe or invalid entries", async () => {
   const ws = await makeWorkspace("swarm-members-plan");
-  assert.equal(await readSwarmMembersAndPlan(ws.appDataDir, "../escape"), null);
-  assert.equal(await readSwarmMembersAndPlan(ws.appDataDir, "missing"), null);
+  assert.equal((await readSwarmMembersAndPlan(ws.appDataDir, "../escape")).status, "error");
+  assert.equal((await readSwarmMembersAndPlan(ws.appDataDir, "missing")).status, "missing");
 
   await writeSwarmJson(swarmFile(ws.appDataDir, "bad", "members.json"), { members: "nope" });
   await writeSwarmJson(swarmFile(ws.appDataDir, "bad", "plan.json"), { bad: true });
-  assert.equal(await readSwarmMembersAndPlan(ws.appDataDir, "bad"), null);
+  assert.equal((await readSwarmMembersAndPlan(ws.appDataDir, "bad")).status, "error");
 
   await writeSwarmJson(swarmFile(ws.appDataDir, "s1", "plan.json"), {
     goal: { title: "Goal", line: "Line" },

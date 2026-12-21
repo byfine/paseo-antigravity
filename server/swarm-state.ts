@@ -1,4 +1,7 @@
-import { open, stat } from "node:fs/promises";
+import {
+  JsonlLines, openActivityFile, READ_CHUNK_BYTES, readFailure,
+  type ActivityFile, type ReadStatus,
+} from "./activity-file";
 import path from "node:path";
 import { z } from "zod";
 import type {
@@ -24,6 +27,7 @@ import {
   parseRawStep,
   parseRawToolCalls,
   parseSendMessageInput,
+  resolveChildTranscriptPath,
   SENDER_RE,
   stripTimestampHeaders,
   SUBAGENT_CREATED_MARKER,
@@ -36,8 +40,6 @@ const MAX_POST_TEXT_LENGTH = 4096;
 const MAX_PROMPT_LENGTH = 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_JSONL_BYTES = 16 * 1024 * 1024;
-const READ_CHUNK_BYTES = 256 * 1024;
-const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 const swarmMetaSchema = z.object({
   version: z.number().optional(),
@@ -87,8 +89,13 @@ const rawBoardPostSchema = z.object({
   kind: z.string().optional(),
 });
 
-function swarmDir(appDataDir: string, nativeSessionId: string): string {
-  return path.join(appDataDir, "brain", nativeSessionId, ".system_generated", "swarm");
+function swarmFile(appDataDir: string, sessionId: string, name: string): ActivityFile {
+  const filePath = path.join(appDataDir, "brain", sessionId, ".system_generated", "swarm", name);
+  return { appDataDir, sessionId, filePath };
+}
+
+function transcript(appDataDir: string, sessionId: string): ActivityFile {
+  return { appDataDir, sessionId, filePath: defaultTranscriptPath(appDataDir, sessionId) };
 }
 
 function phaseFromWakeMode(rawWakeMode: string | undefined): SwarmMemberPhase {
@@ -149,29 +156,29 @@ function handleReadError(error: unknown, options: ReadOptions) {
 }
 
 async function readJsonFile(
-  filePath: string,
+  file: ActivityFile,
   options: ReadOptions,
-): Promise<{ data: unknown; mtimeMs: number } | null> {
+): Promise<{ data: unknown; mtimeMs: number } | null | undefined> {
   let handle;
   try {
     checkActive(options);
-    handle = await open(filePath, "r");
+    const opened = await openActivityFile(file, options.signal);
+    handle = opened.handle;
     checkActive(options);
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_JSON_BYTES) return null;
-    checkActive(options);
-    const raw = await handle.readFile({ encoding: "utf8" });
+    const info = opened.info;
+    if (info.size > MAX_JSON_BYTES) throw new Error("Activity JSON too large");
+    const raw = await handle.readFile({ encoding: "utf8", signal: options.signal });
     return { data: JSON.parse(raw), mtimeMs: info.mtimeMs };
   } catch (error) {
     handleReadError(error, options);
-    return null;
+    return readFailure(error) === "missing" ? null : undefined;
   } finally {
     await handle?.close();
   }
 }
 
 async function visitJsonlLines(
-  filePath: string,
+  file: ActivityFile,
   onLine: (line: string) => void,
   options: ReadOptions,
   shouldRead?: (mtimeMs: number, size: number) => boolean,
@@ -179,50 +186,22 @@ async function visitJsonlLines(
   let handle;
   try {
     checkActive(options);
-    handle = await open(filePath, "r");
+    const opened = await openActivityFile(file, options.signal);
+    handle = opened.handle;
     checkActive(options);
-    const info = await handle.stat();
-    if (!info.isFile()) return null;
+    const info = opened.info;
     if (shouldRead && !shouldRead(info.mtimeMs, info.size)) return info.mtimeMs;
     let offset = Math.max(0, info.size - MAX_JSONL_BYTES);
-    let discarding = offset > 0;
-    let parts: Buffer[] = [];
-    let length = 0;
-    const flush = () => {
-      if (!discarding && length) {
-        const line = Buffer.concat(parts, length).toString("utf8").replace(/\r$/, "");
-        if (line) onLine(line);
-      }
-      parts = [];
-      length = 0;
-      discarding = false;
-    };
-
+    const lines = new JsonlLines(offset > 0);
     while (offset < info.size) {
       checkActive(options);
       const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, info.size - offset));
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
       if (!bytesRead) throw new Error("File truncated during read");
       offset += bytesRead;
-      const chunk = buffer.subarray(0, bytesRead);
-      for (let start = 0; start < bytesRead;) {
-        const newline = chunk.indexOf(0x0a, start);
-        const end = newline === -1 ? bytesRead : newline;
-        if (!discarding) {
-          length += end - start;
-          if (length > MAX_LINE_BYTES) {
-            discarding = true; // Never parse a suffix, even at EOF.
-            parts = [];
-          } else {
-            parts.push(chunk.subarray(start, end));
-          }
-        }
-        if (newline === -1) break;
-        flush();
-        start = newline + 1;
-      }
+      lines.push(buffer.subarray(0, bytesRead), onLine);
     }
-    flush();
+    lines.flush(onLine);
     return info.mtimeMs;
   } catch (error) {
     handleReadError(error, options);
@@ -236,7 +215,7 @@ export interface SwarmMembersAndPlan {
   title?: string;
   plan?: SwarmPlan;
   members: SwarmMember[];
-  membersKnown: boolean;
+  status: ReadStatus;
   mtimeMs: number;
 }
 
@@ -244,18 +223,19 @@ export async function readSwarmMembersAndPlan(
   appDataDir: string,
   nativeSessionId: string,
   options: ReadOptions = {},
-): Promise<SwarmMembersAndPlan | null> {
-  if (!isSafeSessionId(nativeSessionId)) return null;
-  const dir = swarmDir(appDataDir, nativeSessionId);
+): Promise<SwarmMembersAndPlan> {
+  if (!isSafeSessionId(nativeSessionId)) return { status: "error", members: [], mtimeMs: 0 };
   const [membersFile, planFile] = await Promise.all([
-    readJsonFile(path.join(dir, "members.json"), options),
-    readJsonFile(path.join(dir, "plan.json"), options),
+    readJsonFile(swarmFile(appDataDir, nativeSessionId, "members.json"), options),
+    readJsonFile(swarmFile(appDataDir, nativeSessionId, "plan.json"), options),
   ]);
   const parsedPlan = planFile ? rawPlanSchema.safeParse(planFile.data) : null;
   const plan = parsedPlan?.success ? parsedPlan.data : undefined;
 
   const parsedMembersFile = membersFile ? rawMembersFileSchema.safeParse(membersFile.data) : null;
-  if (!parsedMembersFile?.success && !plan) return null;
+  // A valid plan does not establish that the worker list was read.
+  const status = planFile === undefined ? "error"
+    : parsedMembersFile?.success ? "ok" : membersFile === null ? "missing" : "error";
 
   const members: SwarmMember[] = [];
   const rawMembers = parsedMembersFile?.success ? (parsedMembersFile.data.members ?? {}) : {};
@@ -296,7 +276,7 @@ export async function readSwarmMembersAndPlan(
     ...(title ? { title } : {}),
     ...(plan ? { plan } : {}),
     members,
-    membersKnown: parsedMembersFile?.success === true,
+    status,
     mtimeMs,
   };
 }
@@ -313,13 +293,14 @@ interface BoardCache {
   entry?: { path: string; size: number; result: BoardResult };
 }
 
-async function readBoardPosts(boardPath: string, options: ReadOptions): Promise<BoardResult> {
+async function readBoardPosts(file: ActivityFile, options: ReadOptions): Promise<BoardResult> {
+  const boardPath = file.filePath;
   let size = 0;
   let cached: BoardResult | undefined;
   const board: SwarmBoardPost[] = [];
   let totalBoardCount = 0;
 
-  const mtimeMs = await visitJsonlLines(boardPath, (line) => {
+  const mtimeMs = await visitJsonlLines(file, (line) => {
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(line);
@@ -349,6 +330,7 @@ async function readBoardPosts(boardPath: string, options: ReadOptions): Promise<
     }
     return true;
   });
+  checkActive(options);
   if (cached) return cached;
   const result = {
     board,
@@ -368,7 +350,7 @@ interface PendingRootCall {
 }
 
 async function readChildTranscriptSettlement(
-  transcriptPath: string,
+  transcriptPath: ActivityFile,
   options: ReadOptions,
 ): Promise<{ settled: boolean; mtimeMs: number | null }> {
   let sawPlanner = false;
@@ -409,8 +391,9 @@ async function readTranscriptSubagents(
   excludedIds: Set<string>,
   options: ReadOptions,
 ): Promise<{ subagents: SwarmSubagentSummary[]; mtimeMs: number | null }> {
-  const transcriptPath = defaultTranscriptPath(appDataDir, nativeSessionId);
+  const transcriptPath = transcript(appDataDir, nativeSessionId);
   const byId = new Map<string, SwarmSubagentSummary>();
+  const childLogs = new Map<string, ActivityFile>();
   const pending: PendingRootCall[] = [];
   const receivedReply = new Set<string>();
 
@@ -452,6 +435,10 @@ async function readTranscriptSubagents(
       const created = parseCreatedSubagent(rawContent);
       if (!created || created.conversationId === nativeSessionId) return;
       if (excludedIds.has(created.conversationId)) return;
+      const sessionId = created.conversationId;
+      const filePath = resolveChildTranscriptPath(appDataDir, sessionId, created.logAbsoluteUri);
+      if (!filePath) return;
+      childLogs.set(sessionId, { appDataDir, sessionId, filePath });
       const parsed = parseInvokeSubagentInput(call.args);
       const prompt = parsed?.prompt ? clippedText(parsed.prompt, MAX_PROMPT_LENGTH) : undefined;
       receivedReply.delete(created.conversationId);
@@ -497,9 +484,7 @@ async function readTranscriptSubagents(
   for (const id of receivedReply) {
     const target = byId.get(id);
     if (!target || target.status !== "running") continue;
-    const childResult = await readChildTranscriptSettlement(
-      defaultTranscriptPath(appDataDir, id), options,
-    );
+    const childResult = await readChildTranscriptSettlement(childLogs.get(id)!, options);
     if (childResult.settled) target.status = "idle";
     if (maxMtimeMs !== null && childResult.mtimeMs !== null) {
       maxMtimeMs = Math.max(maxMtimeMs, childResult.mtimeMs);
@@ -515,18 +500,16 @@ export async function readSwarmBoardState(
   options: ReadOptions = {},
 ): Promise<SwarmBoardSnapshot | null> {
   if (!isSafeSessionId(nativeSessionId)) return null;
-  const dir = swarmDir(appDataDir, nativeSessionId);
-
   const [metaFile, membersAndPlan, boardResult] = await Promise.all([
-    readJsonFile(path.join(dir, "swarm.json"), options),
+    readJsonFile(swarmFile(appDataDir, nativeSessionId, "swarm.json"), options),
     readSwarmMembersAndPlan(appDataDir, nativeSessionId, options),
-    readBoardPosts(path.join(dir, "board.jsonl"), options),
+    readBoardPosts(swarmFile(appDataDir, nativeSessionId, "board.jsonl"), options),
   ]);
 
   const parsedMeta = metaFile ? swarmMetaSchema.safeParse(metaFile.data) : null;
   const meta = parsedMeta?.success ? parsedMeta.data : undefined;
 
-  const memberIds = new Set((membersAndPlan?.members ?? []).map((member) => member.conversationId));
+  const memberIds = new Set(membersAndPlan.members.map((member) => member.conversationId));
   const { subagents, mtimeMs: transcriptMtimeMs } = await readTranscriptSubagents(
     appDataDir,
     nativeSessionId,
@@ -536,27 +519,20 @@ export async function readSwarmBoardState(
 
   const hasSwarmData =
     meta !== undefined ||
-    (membersAndPlan !== null &&
-      (membersAndPlan.members.length > 0 ||
-        membersAndPlan.title !== undefined ||
-        membersAndPlan.plan !== undefined)) ||
+    membersAndPlan.members.length > 0 ||
+    membersAndPlan.title !== undefined ||
+    membersAndPlan.plan !== undefined ||
     boardResult.totalBoardCount > 0;
   if (!hasSwarmData && subagents.length === 0) {
     return null;
   }
 
-  let maxMtimeMs = Math.max(
+  const maxMtimeMs = Math.max(
     metaFile?.mtimeMs ?? 0,
-    membersAndPlan?.mtimeMs ?? 0,
+    membersAndPlan.mtimeMs,
     boardResult.mtimeMs ?? 0,
     subagents.length > 0 ? (transcriptMtimeMs ?? 0) : 0,
   );
-  if (maxMtimeMs <= 0) {
-    // Fallback if a filesystem omits mtimes.
-    checkActive(options);
-    const dirInfo = await stat(dir).catch(() => null);
-    maxMtimeMs = dirInfo?.mtimeMs ?? 0;
-  }
 
   const swarmId = trimmedString(meta?.swarm_id);
   const backend = trimmedString(meta?.backend);
@@ -564,11 +540,11 @@ export async function readSwarmBoardState(
 
   return {
     ...(swarmId ? { swarmId } : {}),
-    ...(membersAndPlan?.title ? { title: membersAndPlan.title } : {}),
+    ...(membersAndPlan.title ? { title: membersAndPlan.title } : {}),
     ...(backend ? { backend } : {}),
     ...(createdAt ? { createdAt } : {}),
-    ...(membersAndPlan?.plan ? { plan: membersAndPlan.plan } : {}),
-    members: membersAndPlan?.members ?? [],
+    ...(membersAndPlan.plan ? { plan: membersAndPlan.plan } : {}),
+    members: membersAndPlan.members,
     board: boardResult.board,
     totalBoardCount: boardResult.totalBoardCount,
     boardTruncated: boardResult.boardTruncated,

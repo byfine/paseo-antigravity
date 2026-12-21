@@ -236,7 +236,7 @@ Costs and limits:
 
 - Native `delivery: "steer"` requires one open wire `session/prompt`, no replay, pending approvals or Stop, and negotiated `prompt.steer` plus `prompt.message` or `prompt.command` as appropriate. Images also require `prompt.image`. Unsupported blocks, schema requests, missing capabilities and deferred turns without an open prompt go through the SDK.
 - Steers serialize within the original turn. Only a clean predecessor `end_turn` transfers ownership. A 5-second receipt timeout does not end the turn: the transport allows another 5 seconds to reconcile the replies, then closes if ownership is still unknown. Stop keeps its original cancellation deadline across handoffs.
-- Among board tools, only `swarm` with `action: "add"` and `swarm_wait` create turn-scoped background guards. Posting or reading messages does not keep stall recovery disabled after the call finishes. The four board tool cards show only bounded metadata, counts and fixed failure text, never message bodies, briefs or raw JSON.
+- Among board tools, only `swarm` with `action: "add"` and `swarm_wait` create turn-scoped background guards. Posting or reading messages does not keep stall recovery disabled after the call finishes. Native board cards in parent and child timelines show only bounded metadata, counts and fixed failure text, never message bodies, briefs or raw JSON. Native board approval arguments are filtered to the same metadata before the SDK receives them; approval does not preview the message body or brief. This filter does not apply to same-named MCP tools.
 
 ## Local activity monitor (opt-in)
 

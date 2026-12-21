@@ -6,7 +6,6 @@ import {
   buildToolCallItem,
   type CreatedSubagentRecord,
   decodeTranscriptArgs,
-  defaultTranscriptPath,
   extractSystemMessageBody,
   extractUserInputText,
   fileUriToLocalPath,
@@ -39,6 +38,7 @@ import {
   trimmedString,
 } from "./subagent-transcript";
 import { readSwarmMembersAndPlan } from "./swarm-state";
+import { BOARD_FAILURE, isBoardTool } from "./board-tools";
 import { mapUpdateStepsTodo } from "./tool-calls";
 
 export { resolveAntigravityAppDataDir } from "./subagent-transcript";
@@ -49,8 +49,6 @@ const SWARM_ACTIVITY_GRACE_MS = 10_000;
 const MAX_CHILD_EMITTED_BYTES = 2 * 1024 * 1024;
 const MAX_CHILD_ITEMS = 200;
 const MAX_SUBAGENT_DEPTH = 8;
-
-const SWARM_TOOL_NAMES = new Set(["swarm", "post_message", "swarm_wait", "read_board"]);
 
 export type ActivityObserverEvent =
   | {
@@ -133,7 +131,6 @@ interface AcpInvokeInvocation {
 
 interface TranscriptOwnerState {
   id: string;
-  transcriptPath: string;
   reader: JsonlFileReader;
   pendingToolCalls: PendingTranscriptToolCall[];
   fallbackStepIndex: number;
@@ -269,11 +266,9 @@ class ActivityGeneration {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.inReplay = context.history === "replay";
     this.baselineSeeded = context.history !== "skip";
-    const rootTranscriptPath = defaultTranscriptPath(appDataDir, context.nativeSessionId);
     this.rootOwner = {
       id: context.sessionId,
-      transcriptPath: rootTranscriptPath,
-      reader: new JsonlFileReader(rootTranscriptPath),
+      reader: new JsonlFileReader(appDataDir, context.nativeSessionId),
       pendingToolCalls: [],
       fallbackStepIndex: 0,
       depth: 0,
@@ -297,7 +292,7 @@ class ActivityGeneration {
       this.baselinePromise = this.enqueue(async () => {
         if (this.baselineSeeded || !this.isEnabled()) return;
         await this.seedBaseline();
-        if (this.isActive()) this.baselineSeeded = true;
+        if (!this.baselineSeeded) this.syncPollingTimer();
       }).catch(() => undefined);
     }
     return this.baselinePromise;
@@ -305,7 +300,7 @@ class ActivityGeneration {
 
   onToolCall(toolCall: AcpToolCallSnapshot): void {
     if (!this.isActive()) return;
-    if (toolCall.name && SWARM_TOOL_NAMES.has(toolCall.name)) {
+    if (isBoardTool(toolCall.name)) {
       this.lastSwarmToolAt = Date.now();
       this.requestPollAfterActivity();
       return;
@@ -482,6 +477,10 @@ class ActivityGeneration {
 
   private async wakeChild(childId: string, scheduledRevision: number | undefined): Promise<void> {
     if (!this.isEnabled()) return;
+    if (!this.baselineSeeded) {
+      await this.pollAll(false);
+      if (!this.baselineSeeded || !this.isActive()) return;
+    }
     const target = this.children.get(childId);
     let wasHidden = false;
     if (target && target.kind === "subagent" && target.lifecycle.phase === "hidden") {
@@ -580,7 +579,7 @@ class ActivityGeneration {
     const hasRecentSwarmTool =
       this.lastSwarmToolAt !== null && now - this.lastSwarmToolAt < SWARM_ACTIVITY_GRACE_MS;
 
-    if (hasRunningChild || hasPendingInvoke || hasLiveSwarmWorker || hasRecentSwarmTool) {
+    if (!this.baselineSeeded || hasRunningChild || hasPendingInvoke || hasLiveSwarmWorker || hasRecentSwarmTool) {
       if (!this.pollTimer) {
         this.pollTimer = setInterval(() => {
           if (!this.isEnabled()) {
@@ -617,40 +616,42 @@ class ActivityGeneration {
         if (!step) continue;
         await this.processStep(owner, step, { emit: false });
       }
+      if (owner.reader.lastRead === "error") return;
       for (const child of this.childrenByParent.get(owner.id) ?? []) {
-        if (visited.has(child.id)) continue;
+        if (child.kind === "swarm" || visited.has(child.id)) continue;
         visited.add(child.id);
         queue.push(child);
       }
     }
     if (!this.isActive()) return;
-    await this.syncSwarmMembers({ emit: false });
+    if (!(await this.syncSwarmMembers({ emit: false }))) return;
     for (const child of this.children.values()) {
       if (!this.isActive()) return;
-      await child.reader.seekToEnd();
+      if (await child.reader.seekToEnd(this.controller.signal) === "error") return;
     }
+    this.baselineSeeded = this.isActive();
   }
 
+  // Only an authoritative list (or confirmed absence) can complete a baseline.
   private async syncSwarmMembers(options: { emit: boolean }): Promise<boolean> {
     if (!this.isActive()) return false;
     const state = await readSwarmMembersAndPlan(
-      this.appDataDir, this.context.nativeSessionId, { signal: this.controller.signal, strict: true },
-    ).catch(() => null);
-    if (!this.isActive() || !state?.membersKnown) return false;
+      this.appDataDir, this.context.nativeSessionId, { signal: this.controller.signal },
+    );
+    if (!this.isActive() || state.status === "error") return false;
+    if (state.status === "missing") return true;
 
-    let progressed = false;
     const live = new Set(state.members.filter((m) => m.phase !== "killed").map((m) => m.conversationId));
     for (const child of this.children.values()) {
       if (child.kind !== "swarm" || child.lifecycle.phase === "closed" || live.has(child.id)) continue;
       if (isOpenChild(child)) await this.drainChildTranscript(child);
-      if (!this.isActive()) return progressed;
+      if (!this.isActive()) return false;
       this.closeChildTree(child.id);
       this.swarmKilledIds.add(child.id);
       this.lastSwarmToolAt = null;
-      progressed = true;
     }
     for (const member of state.members) {
-      if (!this.isActive()) return progressed;
+      if (!this.isActive()) return false;
       const workerId = member.conversationId;
       if (workerId === this.context.nativeSessionId || this.swarmKilledIds.has(workerId)) continue;
 
@@ -662,7 +663,6 @@ class ActivityGeneration {
           this.swarmKilledIds.add(workerId);
           continue;
         }
-        const transcriptPath = defaultTranscriptPath(this.appDataDir, workerId);
         child = {
           kind: "swarm",
           swarmName: member.name,
@@ -672,8 +672,7 @@ class ActivityGeneration {
           role: member.role,
           prompt: member.task,
           cwd: member.workspace ?? this.context.cwd,
-          transcriptPath,
-          reader: new JsonlFileReader(transcriptPath),
+          reader: new JsonlFileReader(this.appDataDir, workerId),
           pendingToolCalls: [],
           fallbackStepIndex: 0,
           depth: 1,
@@ -687,7 +686,6 @@ class ActivityGeneration {
         const siblings = this.childrenByParent.get(this.rootOwner.id) ?? [];
         siblings.push(child);
         this.childrenByParent.set(this.rootOwner.id, siblings);
-        progressed = true;
       } else {
         child.swarmName = member.name;
         child.role = member.role;
@@ -699,7 +697,6 @@ class ActivityGeneration {
 
       if (child.lifecycle.phase === "hidden") {
         if (!this.openChild(child)) continue;
-        progressed = true;
         if (member.phase === "working") {
           this.startChildTurn(child);
         } else if (member.phase === "waiting" || member.phase === "stopped") {
@@ -710,7 +707,6 @@ class ActivityGeneration {
 
       if (child.lifecycle.phase === "idle" && member.phase === "working") {
         this.startChildTurn(child);
-        progressed = true;
       } else if (
         child.lifecycle.phase === "running" &&
         (member.phase === "waiting" || member.phase === "stopped")
@@ -718,19 +714,20 @@ class ActivityGeneration {
         await this.drainChildTranscript(child);
         if (child.lifecycle.phase === "running") {
           this.finishChildTurn(child, "completed");
-          progressed = true;
         }
       }
     }
-    return progressed;
+    return true;
   }
 
   private async pollAll(finalizeReplay: boolean): Promise<void> {
     if (!this.isActive()) return;
     if (!this.baselineSeeded) {
       await this.seedBaseline();
-      if (!this.isActive()) return;
-      this.baselineSeeded = true;
+      if (!this.baselineSeeded) {
+        this.syncPollingTimer();
+        return;
+      }
     }
     await this.syncSwarmMembers({ emit: true });
     let progressed = true;
@@ -1205,12 +1202,12 @@ class ActivityGeneration {
       this.emitChildItem(childOwner, pending.todoItem, timestamp);
       return;
     }
-    const safeError =
-      status === "failed"
-        ? pending.name === "define_subagent"
-          ? { message: "define_subagent failed" }
-          : (trimmedString(step.error) ?? outputText ?? "Tool failed")
-        : null;
+    let safeError: JsonValue = null;
+    if (status === "failed") {
+      if (isBoardTool(pending.name)) safeError = { message: BOARD_FAILURE };
+      else if (pending.name === "define_subagent") safeError = { message: "define_subagent failed" };
+      else safeError = trimmedString(step.error) ?? outputText ?? "Tool failed";
+    }
     this.emitChildItem(
       childOwner,
       buildToolCallItem({
@@ -1277,12 +1274,15 @@ class ActivityGeneration {
     if (!canHaveSubagents(owner)) return false;
     if (this.children.get(owner.id)?.lifecycle.phase === "closed") return false;
 
+    const transcriptPath = resolveChildTranscriptPath(this.appDataDir, childId, created.logAbsoluteUri);
+    if (!transcriptPath) return false;
     const invokeInput = parseInvokeSubagentInput(pending.args);
     const isRootOwner = owner.id === this.rootOwner.id;
     const matchedInvocation =
       options.emit && isRootOwner ? this.claimAcpInvocation(childId, invokeInput) : null;
     const child = this.createChildState({
       childId,
+      transcriptPath,
       owner,
       created,
       invokeInput,
@@ -1307,6 +1307,7 @@ class ActivityGeneration {
 
   private createChildState(params: {
     childId: string;
+    transcriptPath: string;
     owner: TranscriptOwnerState;
     created: CreatedSubagentRecord;
     invokeInput: AntigravityInvokeSubagentInput | undefined;
@@ -1318,11 +1319,6 @@ class ActivityGeneration {
       owner.id === this.rootOwner.id
         ? this.context.cwd
         : (this.children.get(owner.id)?.cwd ?? this.context.cwd);
-    const transcriptPath = resolveChildTranscriptPath(
-      this.appDataDir,
-      childId,
-      created.logAbsoluteUri,
-    );
     return {
       kind: "subagent",
       id: childId,
@@ -1332,8 +1328,7 @@ class ActivityGeneration {
       typeName: invokeInput?.typeName ?? matchedInvocation?.typeName,
       prompt: invokeInput?.prompt ?? matchedInvocation?.prompt,
       cwd: fileUriToLocalPath(created.workspaceUris?.[0]) ?? parentCwd,
-      transcriptPath,
-      reader: new JsonlFileReader(transcriptPath),
+      reader: new JsonlFileReader(this.appDataDir, childId, params.transcriptPath),
       pendingToolCalls: [],
       fallbackStepIndex: 0,
       depth: owner.depth + 1,
