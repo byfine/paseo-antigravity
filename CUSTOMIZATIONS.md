@@ -3,7 +3,7 @@
 ## Fork 关系
 - **本仓库**：`byfine/paseo-antigravity`
 - **上游源仓库**：`robbin/paseo-antigravity`
-- **当前已同步上游基线**：`12713ae`（`v0.14.0+`，同步日期：`2026-12-19`）
+- **当前已同步上游基线**：`df25923`（`v0.15.0`，同步日期：`2026-12-21`）
 
 ## 当前保留的本地定制
 - **`ae803d3`** — `feat: support Windows agy.exe in shared catalog cache key`
@@ -19,6 +19,7 @@
   - **定制内容**：在 Windows 上为 `agy.exe` 子进程默认注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（允许外部环境覆写），避免 `agy --bg-updater` 后台拉起 `agy --version` 时弹出可见控制台黑框。
 
 ## 历史冲突合并说明
+- **2026-12-21 同步 `df25923`（`v0.15.0`）**：上游 11 笔提交（含原生 wire steer、只读本地 transcript/swarm subsession 投影、Swarm Board 面板与 composer pill、Windows 测试临时目录清理修复及 `v0.15.0` 发布）合入；仅 `server/transport.ts` 自动合并，零冲突、无语义重叠，完整保留本地 2 项 Windows 定制（`ae803d3` 与 `8cd0277`）。合并后 `npm run typecheck` 与 `npm test` 全部通过（1046 passed，0 failed，10 Windows-only skipped）。
 - **2026-12-19 同步 `12713ae`（`v0.14.0+`）**：上游 16 笔提交（含 `v0.14.0`、`update_steps` 原生 Paseo todo 映射、原生 subagent 卡片与隐私脱敏、SDK 0.22 适配、`ce3333b` catalog 工作区目录校验、`f19afd7` model-only usage buckets 与覆盖率门禁）合入；仅 `server/catalog-cache-key.ts` 与本地 `ae803d3` 产生 1 处内容冲突，采用叠加融合（additive）保留上游 `invalidCatalogCwd` 与 `target.scope === "workspace"` 目录校验，同时继续委托本地 `computeCatalogCacheKey` 支持 Windows `agy.exe` 与大小写无关环境变量；`server/usage.ts` 与 `server/transport.ts` 自动合并并完整保留 `8cd0277`（`AGY_CLI_DISABLE_AUTO_UPDATE=true`）。合并后 `npm run typecheck` 与 `tests/catalog-cache-key.test.ts`（含 Windows 专项）及 macOS Node 24 全量 `npm test` 全部通过。
 - **2026-12-18 同步 `c7a816e`（`v0.13.1+`）**：上游 `c7a816e`（`.github/workflows/windows.yml` 增加 `concurrency` `cancel-in-progress` 配置）零冲突合入，本地 2 项 Windows 定制（`ae803d3`、`8cd0277`）继续完整保留。合并后 `npm run typecheck` 与 `npm test` 全部通过（851 passed，0 failed，10 Windows-only skipped）。
 - **2026-12-16 同步 `v0.13.1`（`2194654` .. `16cc584`）**：上游 `2194654`（MCP lazy proxy 基于会话预检 schema 对嵌套容器参数执行一次解包纠偏）与 `16cc584`（`v0.13.1` release）合入；`server/transport.ts` 自动合并，与本地 2 项 Windows 定制（`ae803d3`、`8cd0277`）无冲突、无功能重叠，均继续保留。合并后 `npm run typecheck` 与 `npm test` 全部通过（851 passed，0 failed，10 Windows-only skipped）。
