@@ -121,6 +121,8 @@ export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (
       } };
     }
   }
+  const board = boardCard(call);
+  if (board) return board;
   const detail = mapNativeDetail(call);
   if (detail?.type === "plain_text") {
     // Both SDKs copy snapshot.output into failed rows, bypassing detail.
@@ -151,6 +153,48 @@ function botCard(label: string, ...sections: (string | undefined)[]): ProviderTo
     ...(text ? { text: clipped(text, 4096) } : {}) };
 }
 
+const boardLabels = new Map([
+  ["swarm", "Swarm"], ["post_message", "Post message"],
+  ["read_board", "Read board"], ["swarm_wait", "Wait for board"],
+]);
+const boardActions = new Set(["add", "status", "models", "title", "kill", "model"]);
+const boardIdentifier = (value: unknown) =>
+  typeof value === "string" && /^[\p{L}\p{N}_.-]{1,64}$/u.test(value) ? value : undefined;
+
+function boardCard(call: AcpToolCallSnapshot): AcpToolCallSnapshot | undefined {
+  const name = call.name ?? call.title;
+  let label = boardLabels.get(name);
+  if (!label) return;
+  const args = call.input && typeof call.input === "object" && !Array.isArray(call.input) ? call.input : {};
+  const output = call.output && typeof call.output === "object" && !Array.isArray(call.output) ? call.output : {};
+  const lines: string[] = [];
+  if (name === "swarm") {
+    const action = typeof args.action === "string" && boardActions.has(args.action) ? args.action : undefined;
+    const worker = boardIdentifier(args.name);
+    if (action) lines.push(`Action: ${action}`);
+    if (worker) lines.push(`Name: ${worker}`);
+    if (action || worker) label += ": " + [action, worker].filter(Boolean).join(" ");
+    if (Array.isArray(output.members)) lines.push(`Members: ${output.members.length}`);
+  } else {
+    const channel = boardIdentifier(args.channel);
+    if (channel) lines.push(`Channel: ${channel}`);
+    if (name !== "post_message") {
+      const since = typeof args.since === "string" && /^\d{1,16}$/.test(args.since) ? Number(args.since) : args.since;
+      if (typeof since === "number" && Number.isSafeInteger(since) && since >= 0) lines.push(`Since: ${since}`);
+      if (name === "swarm_wait" && typeof args.mentions_only === "boolean")
+        lines.push(`Mentions only: ${args.mentions_only}`);
+      const messages = Array.isArray(call.output) ? call.output : output.messages;
+      if (Array.isArray(messages)) lines.push(`Messages: ${messages.length}`);
+    }
+  }
+  // Rebuild the presentation snapshot: both SDKs can use output directly
+  // as a failed row's error. Never copy board text, JSON, briefs or replies.
+  const failure = call.status === "failed" ? "Board operation failed." : null;
+  if (failure) lines.push(failure);
+  return { id: call.id, name, title: name, status: call.status, input: null,
+    output: failure, locations: [], detail: botCard(label, lines.join("\n")) };
+}
+
 function mapNativeDetail(
   call: AcpToolCallSnapshot,
 ): ProviderToolCallDetail | undefined {
@@ -177,32 +221,6 @@ function mapNativeDetail(
       const header = [action && `Action: ${action}`,
         ids.length && `Conversation IDs: ${ids.join(", ")}${more ? ", …" : ""}`].filter(Boolean).join("\n");
       return botCard((action ?? "Manage subagents") + count, header, agentOutput(call.output));
-    }
-    case "swarm": {
-      const action = field(args.action), name = field(args.name);
-      const workspace = field(args.workspace), model = field(args.model);
-      const label = action ? `Swarm: ${action}${name ? ` ${name}` : ""}` :
-        name ? `Swarm: ${name}` : "Swarm";
-      const header = [action && `Action: ${action}`, name && `Name: ${name}`,
-        workspace && `Workspace: ${workspace}`, model && `Model: ${model}`].filter(Boolean).join("\n");
-      return botCard(label, header, field(args.brief), agentOutput(call.output));
-    }
-    case "post_message": {
-      return botCard("Post message", field(args.text), agentOutput(call.output));
-    }
-    case "read_board": {
-      const channel = field(args.channel);
-      const since = typeof args.since === "number" && Number.isFinite(args.since)
-        ? String(args.since) : field(args.since, 64);
-      const header = [channel && `Channel: ${channel}`, since && `Since: ${since}`].filter(Boolean).join("\n");
-      return botCard("Read board", header, agentOutput(call.output));
-    }
-    case "swarm_wait": {
-      const since = typeof args.since === "number" && Number.isFinite(args.since)
-        ? String(args.since) : field(args.since, 64);
-      const mentionsOnly = typeof args.mentions_only === "boolean" ? String(args.mentions_only) : undefined;
-      const header = [since && `Since: ${since}`, mentionsOnly && `Mentions only: ${mentionsOnly}`].filter(Boolean).join("\n");
-      return botCard("Wait for board", header, agentOutput(call.output));
     }
     case "run_command": {
       const input = shellInput.safeParse(call.input).data;

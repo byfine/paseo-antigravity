@@ -84,7 +84,6 @@ export class BackgroundTasks {
       name === "invoke_subagent" ||
       name === "schedule" ||
       name === "swarm_wait" ||
-      name === "post_message" ||
       (name === "swarm" && input.action === "add");
     const nextKind = old?.kind === "async" ? "async" :
       old?.kind === "command" || name === "run_command" ? "command" :

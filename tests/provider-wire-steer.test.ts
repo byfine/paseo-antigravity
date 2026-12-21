@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -19,7 +19,7 @@ function createFixtureScript(dir: string): string {
     scriptPath,
     `
 import readline from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 
 const logPath = ${JSON.stringify(logPath)};
 const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n");
@@ -28,6 +28,7 @@ const log = (entry) => appendFileSync(logPath, JSON.stringify(entry) + "\\n");
 
 let activePromptId = null;
 let mode = null;
+let predecessor = null;
 let timerHandle = null;
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
@@ -58,6 +59,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     return reply({});
   }
   if (m.method === "session/cancel") {
+    if (mode === "stop-race") {
+      // FinishSteer wins the race, but the new owner never answers Stop.
+      return send({ id: predecessor, result: { stopReason: "end_turn" } });
+    }
     if (activePromptId !== null) {
       const id = activePromptId;
       activePromptId = null;
@@ -133,7 +138,29 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       // with end_turn and transfers live stream ownership to the new wire prompt.
       const prev = activePromptId;
       activePromptId = m.id;
+      if (text === "STOP_RACE") {
+        mode = "stop-race";
+        predecessor = prev;
+        return update("native-root", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Steer pending" } });
+      }
+      if (text === "LATE_HANDOFF") {
+        const gate = setInterval(() => {
+          if (!existsSync(logPath + ".release")) return;
+          clearInterval(gate);
+          send({ id: prev, result: { stopReason: "end_turn" } });
+          setTimeout(() => {
+            update("native-root", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Late owner reply" } });
+            reply({ stopReason: "end_turn" });
+            activePromptId = null;
+          }, 60);
+        }, 10);
+        return;
+      }
       send({ id: prev, result: { stopReason: "end_turn" } });
+      if (text === "OWNER_ERROR") {
+        activePromptId = null;
+        return send({ id: m.id, error: { code: -32001, message: "PRIVATE_MESSAGE", data: { token: "PRIVATE_DATA" } } });
+      }
       setTimeout(() => {
         if (!activePromptId) return;
         update("native-root", {
@@ -448,64 +475,123 @@ test("provider intercepts open-prompt steer on the wire without session/cancel a
   assert.equal(wireAfterRapid.some((entry) => entry.method === "session/cancel"), false);
 });
 
-test("image steer falls back to core when prompt.image capability is not negotiated", async (t) => {
-  const root = makeTempRoot("provider-steer-no-img-");
+async function heldTurn(t: TestContext, capabilities = ["prompt.message", "prompt.steer"]) {
+  const root = makeTempRoot("provider-held-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const script = createFixtureScript(root);
   const conn = await provider({
     checkVersion: async () => "1.6.1",
+    limits: { startup: 5000, cancel: 300 },
   }).connect({
     versions: [1],
-    capabilities: ["prompt.message", "prompt.steer", "session.persistence"],
+    capabilities,
     launch: { command: process.execPath, args: [script], env: { PATH: process.env.PATH ?? "" } },
   });
   t.after(() => conn.close());
-
   const events: ProviderEvent[] = [];
   conn.onEvent((event) => events.push(event));
-
   await conn.send({
-    type: "session.open",
-    requestId: "open-no-img",
-    sessionId: "s",
-    history: "skip",
-    config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: true },
+    type: "session.open", requestId: "open", sessionId: "s", history: "skip",
+    config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: false },
   });
-  await waitFor(events, (e) => e.type === "session.ready" && e.sessionId === "s");
+  await waitFor(events, e => e.type === "session.ready");
   await conn.send({
-    type: "session.prompt",
-    sessionId: "s",
+    type: "session.prompt", sessionId: "s",
     prompt: {
-      clientMessageId: "m-no-img",
-      delivery: "auto",
+      clientMessageId: "initial", delivery: "auto",
       input: { type: "message", content: [{ type: "text", text: "HOLD_OPEN" }] },
     },
   });
-  await waitFor(events, (e) => e.type === "session.turn" && e.state === "started");
-  await assert.rejects(
-    () =>
-      conn.send({
-        type: "session.prompt",
-        sessionId: "s",
-        prompt: {
-          clientMessageId: "steer-no-img",
-          delivery: "steer",
-          input: {
-            type: "message",
-            content: [
-              { type: "text", text: "No img cap" },
-              { type: "image", data: "AA==", mimeType: "image/png" },
-            ],
-          },
-        },
-      }),
-    /prompt\.image/,
-  );
-  assert.equal(
-    readWireLog(root).some((entry) => typeof entry.id === "string" && entry.id.startsWith("agy-steer:")),
-    false,
-  );
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message");
+  const steer = (text: string) => conn.send({
+    type: "session.prompt", sessionId: "s",
+    prompt: {
+      clientMessageId: "steer", delivery: "steer",
+      input: { type: "message", content: [{ type: "text", text }] },
+    },
+  });
+  const receipt = () => events.find(e => e.type === "session.prompt_result" && e.clientMessageId === "steer");
+  return { root, conn, events, steer, receipt };
+}
+
+test("5s steer timeout fails only its receipt; a late handoff continues the original SDK turn", async t => {
+  const { root, events, steer, receipt } = await heldTurn(t);
+  const start = Date.now();
+  await steer("LATE_HANDOFF");
+  assert.ok(Date.now() - start >= 5000);
+  const result = receipt();
+  assert.ok(result?.type === "session.prompt_result" && result.result.type === "failed");
+  assert.match(result.result.error.message, /timed out/);
+  writeFileSync(path.join(root, "wire-log.jsonl.release"), "");
+  const end = await waitFor(events, e => e.type === "session.turn" && e.state === "completed");
+  const late = events.findIndex(e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
+    e.item.text.includes("Late owner reply"));
+  assert.ok(late > events.indexOf(result) && late < events.indexOf(end));
+  assert.equal(events.filter(e => e.type === "session.turn").length, 2);
+  assert.equal(events.filter(e => e.type === "session.prompt_result" && e.clientMessageId === "steer").length, 1);
 });
+
+test("Stop before handoff keeps the cancel deadline on a hung new owner", async t => {
+  const { events, conn, steer, receipt } = await heldTurn(t);
+  const pending = steer("STOP_RACE");
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
+    e.item.text.includes("Steer pending"));
+  await conn.send({ type: "session.interrupt", sessionId: "s", requestId: "stop" });
+  await pending;
+  const result = receipt();
+  assert.ok(result?.type === "session.prompt_result" && result.result.type === "failed");
+  assert.match(result.result.error.message, /cancelled/);
+  const failure = await waitFor(events, e => e.type === "session.runtime_failed");
+  assert.ok(failure.type === "session.runtime_failed");
+  assert.match(failure.error.message, /cancel request/);
+  assert.ok(!events.some(e => e.type === "session.turn" && e.state === "completed"));
+});
+
+test("owner RPC failure after handoff fails the turn with a safe code, not raw error details", async t => {
+  const { events, steer, receipt } = await heldTurn(t);
+  await steer("OWNER_ERROR");
+  const result = receipt();
+  assert.ok(result?.type === "session.prompt_result" && result.result.type === "steer");
+  const failure = await waitFor(events, e => e.type === "session.turn" && e.state === "failed");
+  assert.ok(failure.type === "session.turn" && failure.state === "failed");
+  assert.match(failure.error?.message ?? "", /Steered prompt failed .*code -32001/);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/);
+});
+
+for (const missing of ["prompt.steer", "prompt.image", "prompt.command", "unknown block"]) {
+  test(`steer defers to SDK validation: ${missing}`, async t => {
+    const { conn, root, events } = await heldTurn(t, ["prompt.message", "prompt.steer"].filter(c => c !== missing));
+    const send = () => conn.send({
+      type: "session.prompt", sessionId: "s",
+      prompt: {
+        clientMessageId: "steer", delivery: "steer",
+        input: missing === "prompt.command" ? { type: "command", name: "help", arguments: "" } : {
+          type: "message",
+          content: [
+            { type: "text", text: "fallback" },
+            ...(missing === "prompt.image" ? [{ type: "image" as const, data: "AA==", mimeType: "image/png" }] :
+              missing === "unknown block" ? [{ type: "unknown", value: "PRIVATE" } as never] : []),
+          ],
+        },
+      },
+    });
+    if (missing === "unknown block") {
+      // 0.17 rejects unknown variants; newer SDKs may skip them and reject
+      // the remaining prompt because the turn is not deferred.
+      try {
+        await send();
+        const event = await waitFor(events, e => e.type === "session.prompt_result" && e.clientMessageId === "steer");
+        assert.ok(event.type === "session.prompt_result" && event.result.type === "failed");
+        assert.match(event.result.error.message, /deferred/);
+      } catch (error) {
+        assert.equal((error as Error).name, "ZodError");
+      }
+    } else {
+      await assert.rejects(send, new RegExp(missing));
+    }
+    assert.equal(readWireLog(root).filter(entry => entry.method === "session/prompt").length, 1);
+  });
+}
 
 test("deferred steer (openPrompts === 0) bypasses wire steer and passes through to core", async (t) => {
   const root = makeTempRoot("provider-deferred-steer-");
@@ -561,4 +647,3 @@ test("deferred steer (openPrompts === 0) bypasses wire steer and passes through 
   );
   assert.equal(wireSteerFrames.length, 0);
 });
-

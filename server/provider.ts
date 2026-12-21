@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
+import { ProviderInputSchema } from "@getpaseo/plugin/server/provider";
 import type {
   ProviderConnection,
   ProviderEvent,
@@ -552,6 +553,7 @@ export function provider(
           forgetReplacement(e.sessionId, e.clientMessageId);
         if (e.type === "session.closed" || e.type === "session.runtime_failed") {
           stopSessionActivity(e.sessionId);
+          sessionCapabilities.delete(e.sessionId);
           replacements.delete(e.sessionId);
         }
         // Paseo validates the import directory before sending session.open.
@@ -576,10 +578,6 @@ export function provider(
             ].includes(e.error?.message ?? "")
           )
             e = { ...e, error: { ...e.error, message: reason } };
-        }
-        if (e.type === "session.closed" || e.type === "session.runtime_failed") {
-          sessionCapabilities.delete(e.sessionId);
-          replacements.delete(e.sessionId);
         }
         if (e.type === "session.opened" && !e.parentSessionId) {
           sessionCapabilities.set(e.sessionId, e.capabilities);
@@ -770,18 +768,19 @@ export function provider(
             input.prompt.outputSchema === undefined
           ) {
             const transport = transports.get(input.sessionId);
-            const nativeSessionId = transport?.watch.turn?.nativeSessionId;
+            const turn = transport?.watch.turn;
+            const nativeSessionId = turn?.nativeSessionId;
+            const negotiated = sessionCapabilities.get(input.sessionId);
             if (
               transport?.usable &&
               nativeSessionId &&
-              transport.canWireSteer(nativeSessionId)
+              negotiated?.includes("prompt.steer") &&
+              transport.canWireSteer(nativeSessionId) &&
+              ProviderInputSchema.safeParse(input).success
             ) {
-              const acpBlocks = toWireSteerBlocks(
-                input.prompt.input,
-                sessionCapabilities.get(input.sessionId) ?? core.capabilities,
-              );
+              const acpBlocks = toWireSteerBlocks(input.prompt.input, negotiated);
               if (acpBlocks) {
-                const turnId = transport.watch.turn?.turnId;
+                const turnId = turn.turnId;
                 const clientMessageId = input.prompt.clientMessageId;
                 const userText = acpBlocks
                   .filter(
@@ -792,8 +791,7 @@ export function provider(
                   .join("\n");
                 return transport.steerPrompt(nativeSessionId, acpBlocks).then((res) => {
                   if (closed || transports.get(input.sessionId) !== transport) return;
-                  const activeTurnId = transport.watch.turn?.turnId ?? turnId;
-                  if (res.ok && activeTurnId) {
+                  if (res.ok) {
                     emit({
                       type: "timeline.item",
                       sessionId: input.sessionId,
@@ -808,7 +806,7 @@ export function provider(
                       type: "session.prompt_result",
                       sessionId: input.sessionId,
                       clientMessageId,
-                      result: { type: "steer", turnId: activeTurnId },
+                      result: { type: "steer", turnId },
                     });
                   } else {
                     emit({
@@ -817,7 +815,7 @@ export function provider(
                       clientMessageId,
                       result: {
                         type: "failed",
-                        error: { message: res.ok ? "No active turn for steer." : res.error },
+                        error: { message: res.error },
                       },
                     });
                   }

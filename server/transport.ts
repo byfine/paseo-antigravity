@@ -114,7 +114,7 @@ export function createTransport(
     sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
   }
   const watch = new Watch(limits, stallConfig);
-  const wireSteer = new WireSteer();
+  const wireSteer = new WireSteer(watch.handoffPrompt.bind(watch));
   const toolResults = new ToolResultMapper();
   const definitions = new SubagentDefinitions();
   const metaToolCalls = new MetaToolCalls(context.mcpServerNames);
@@ -211,8 +211,6 @@ export function createTransport(
     void close();
   };
   const applyInbound = (step: WireSteerInbound, now: number) => {
-    if (step.handoff)
-      watch.handoffPrompt(step.handoff.sessionId, step.handoff.fromId, step.handoff.toId, now);
     if (step.watchFrame) watch.observe("in", step.watchFrame, now);
     if (!step.swallow && step.coreFrame)
       controller.enqueue(toolResults.map(step.coreFrame));
@@ -228,7 +226,13 @@ export function createTransport(
     const coerce = !metaToolsAmbiguous && context.metaTools === "proxy" && context.coerceToolArgs &&
       typeof nativeSessionId === "string" && !watch.replaying(nativeSessionId) ? context.coerceToolArgs : undefined;
     const frame = definitions.map(metaToolCalls.map(wire, restoreMetaTool, coerce));
-    applyInbound(wireSteer.inbound(frame), Date.now());
+    const now = clock();
+    // A late response must not clear an expired Stop between watchdog ticks.
+    if (wireSteer.trackingSteer) {
+      const failure = watch.cancelFailure(now) ?? wireSteer.check(now);
+      if (failure) throw new Error(failure);
+    }
+    applyInbound(wireSteer.inbound(frame, now), now);
   };
   // agy >=1.5.15 finishes history before the load response. Preserve wire order;
   // a live session need not become quiet after that boundary.
@@ -301,13 +305,18 @@ export function createTransport(
       limits.stall ?? defaults.stall!, limits.blockedNotice ?? defaults.blockedNotice!),
   );
   let lastTick = Date.now();
-  const timer = setInterval(() => {
+  const clock = () => {
     const now = Date.now();
     if (now - lastTick > interval + 5000 || now < lastTick)
-      watch.resume(now, lastTick);
+      wireSteer.resume(watch.resume(now, lastTick));
     lastTick = now;
+    return now;
+  };
+  const timer = setInterval(() => {
+    const now = clock();
     const result = watch.check(now);
-    if (result.failure) fail(result.failure);
+    const deadlineFailure = result.failure ?? wireSteer.check(now);
+    if (deadlineFailure) fail(deadlineFailure);
     else if (result.stall && !closed && !failure && !ending) onStall(result.stall);
     else if (result.blockedTurn && !closed && !failure && !ending && !exitInfo && !treeExited)
       onBlockedTurn(result.blockedTurn);
@@ -368,7 +377,11 @@ export function createTransport(
       write(frame) {
         if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
         loadBoundary.outgoing(frame);
-        wireSteer.observeOutbound(frame);
+        const conflict = wireSteer.observeOutbound(frame);
+        if (conflict) {
+          fail(conflict);
+          throw new Error(conflict);
+        }
         watch.observe("out", frame, Date.now());
         const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
         const cancelWritten = "method" in frame && frame.method === "session/cancel" &&
@@ -469,18 +482,10 @@ export function createTransport(
     if (!started.ok) return Promise.resolve(started);
     try {
       stdin.write(JSON.stringify(started.frame) + "\n", (error) => {
-        if (error) {
-          if (!closed) {
-            recordFailure("Antigravity stdin pipe closed.");
-            drainThenClose();
-          }
-          started.writeFailed();
-        }
+        if (error) fail("Antigravity stdin pipe closed.");
       });
     } catch {
-      recordFailure("Failed to write to Antigravity stdin pipe.");
-      drainThenClose();
-      started.writeFailed();
+      fail("Failed to write to Antigravity stdin pipe.");
     }
     return started.promise;
   };
@@ -489,7 +494,15 @@ export function createTransport(
     prompt: readonly Record<string, unknown>[],
     options?: { timeoutMs?: number },
   ): Promise<WireSteerResult> => {
-    const run = steerTail.then(() => steerPromptOnce(nativeSessionId, prompt, options));
+    // The owner wire ID may change between serialized steers, but the SDK
+    // turn and its original RPC must both still be the ones we queued for.
+    const turn = watch.turn;
+    const coreId = wireSteer.coreId;
+    const run = steerTail.then(() => {
+      if (!turn || turn !== watch.turn || coreId === undefined || coreId !== wireSteer.coreId)
+        return { ok: false as const, error: "Wire steer is not available for this turn." };
+      return steerPromptOnce(nativeSessionId, prompt, options);
+    });
     steerTail = run.then(() => undefined, () => undefined);
     return run;
   };

@@ -116,7 +116,7 @@ function renderSteerBlock(
       return { type: "text", text: lines.join("\n") };
     }
     default:
-      return { type: "text", text: JSON.stringify(part) };
+      return undefined;
   }
 }
 
@@ -129,7 +129,8 @@ export function toWireSteerBlocks(
     const suffix = input.arguments ? ` ${input.arguments}` : "";
     return [{ type: "text", text: `/${input.name}${suffix}` }];
   }
-  if (input.content.length === 0) return undefined;
+  if (input.type !== "message" || !sessionCapabilities.includes("prompt.message") ||
+      input.content.length === 0) return undefined;
   const blocks: Array<Record<string, unknown>> = [];
   for (const part of input.content) {
     const block = renderSteerBlock(part, sessionCapabilities);
@@ -147,7 +148,6 @@ export interface WireSteerInbound {
   swallow: boolean;
   coreFrame?: AcpStreamMessage;
   watchFrame?: AcpStreamMessage;
-  handoff?: { sessionId: string; fromId: Id; toId: string };
   synthetic?: AcpStreamMessage[];
   followUp?: WireSteerInbound;
 }
@@ -156,10 +156,12 @@ interface PendingSteer {
   wireId: string;
   sessionId: string;
   predecessorId: Id;
-  corePromptId: Id;
-  timer: ReturnType<typeof setTimeout>;
+  startedAt: number;
+  timeoutMs: number;
   earlySteerFrame?: AcpStreamMessage;
-  resolve: (result: WireSteerResult) => void;
+  // Receipt expiry does not decide which RPC still owns the SDK turn.
+  resolve?: (result: WireSteerResult) => void;
+  stopping?: boolean;
 }
 
 export const DEFAULT_STEER_TIMEOUT_MS = 5_000;
@@ -210,6 +212,32 @@ export class WireSteer {
   private pending?: PendingSteer;
   private ignoredIds = new Set<string>();
 
+  constructor(private readonly handoff: (session: string, from: Id, to: Id, now: number) => boolean) {}
+
+  get coreId() { return this.corePromptId; }
+
+  get trackingSteer() {
+    return !!this.pending || this.ownerWireId !== this.corePromptId;
+  }
+
+  resume(rebase: (at: number) => number) {
+    if (this.pending) this.pending.startedAt = rebase(this.pending.startedAt);
+  }
+
+  /** Driven by the transport's sleep-aware watchdog, not a separate wall timer. */
+  check(now: number): string | undefined {
+    const pending = this.pending;
+    if (!pending || pending.stopping) return;
+    if (pending.resolve) {
+      if (now - pending.startedAt >= pending.timeoutMs) {
+        this.failReceipt(pending, "Steer prompt timed out.");
+        pending.startedAt = now;
+      }
+    } else if (now - pending.startedAt >= DEFAULT_STEER_TIMEOUT_MS) {
+      return "Antigravity could not confirm steer ownership; closed the session without resending.";
+    }
+  }
+
   canSteer(nativeSessionId: string, activePromptId: Id | undefined): boolean {
     if (this.pending) return false;
     if (activePromptId === undefined) return false;
@@ -222,26 +250,27 @@ export class WireSteer {
     return this.pending?.sessionId === nativeSessionId;
   }
 
-  observeOutbound(frame: AcpStreamMessage): void {
+  observeOutbound(frame: AcpStreamMessage): string | undefined {
     const m = record(frame);
     const id = typeof m.id === "string" || typeof m.id === "number" ? m.id : undefined;
     const sid = typeof record(m.params).sessionId === "string"
       ? (record(m.params).sessionId as string)
       : undefined;
     if (m.method === "session/cancel" && sid) {
-      if (this.pending?.sessionId === sid)
-        this.cancelPending("Session was cancelled during steer.");
+      if (this.pending?.sessionId === sid) {
+        this.pending.stopping = true; // Watch owns the original cancel deadline.
+        this.failReceipt(this.pending, "Session was cancelled during steer.");
+      }
       return;
     }
     if (m.method === "session/load" && sid) {
-      if (this.pending?.sessionId === sid)
-        this.cancelPending("Session reloaded during steer.");
+      if (this.trackingSteer && this.sessionId === sid)
+        return "Session reloaded during steer.";
       if (this.sessionId === sid) this.clearActive();
       return;
     }
     if (m.method === "session/prompt" && sid && id !== undefined) {
-      if (this.pending)
-        this.cancelPending("Superseded by another prompt.");
+      if (this.trackingSteer) return "Superseded by another prompt during steer.";
       this.sessionId = sid;
       this.corePromptId = id;
       this.ownerWireId = id;
@@ -253,7 +282,7 @@ export class WireSteer {
     prompt: readonly Record<string, unknown>[],
     timeoutMs: number = DEFAULT_STEER_TIMEOUT_MS,
   ):
-    | { ok: true; wireId: string; frame: AcpStreamMessage; promise: Promise<WireSteerResult>; writeFailed: () => void }
+    | { ok: true; wireId: string; frame: AcpStreamMessage; promise: Promise<WireSteerResult> }
     | { ok: false; error: string } {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
       return { ok: false, error: "Invalid steer timeout." };
@@ -262,22 +291,16 @@ export class WireSteer {
       return { ok: false, error: "Wire steer is not available for this turn." };
     const wireId = `agy-steer:${++this.seq}`;
     const predecessorId = this.ownerWireId;
-    const corePromptId = this.corePromptId;
     let resolve!: (result: WireSteerResult) => void;
     const promise = new Promise<WireSteerResult>((r) => {
       resolve = r;
     });
-    const timer = setTimeout(() => {
-      if (this.pending?.wireId !== wireId) return;
-      this.cancelPending("Steer prompt timed out.");
-    }, timeoutMs);
-    timer.unref?.();
     const pending: PendingSteer = {
       wireId,
       sessionId: nativeSessionId,
       predecessorId,
-      corePromptId,
-      timer,
+      startedAt: Date.now(),
+      timeoutMs,
       resolve,
     };
     this.pending = pending;
@@ -287,14 +310,10 @@ export class WireSteer {
       method: "session/prompt",
       params: { sessionId: nativeSessionId, prompt },
     } as AcpStreamMessage;
-    const writeFailed = () => {
-      if (this.pending !== pending) return;
-      this.cancelPending("Failed to write steer prompt.");
-    };
-    return { ok: true, wireId, frame, promise, writeFailed };
+    return { ok: true, wireId, frame, promise };
   }
 
-  inbound(frame: AcpStreamMessage): WireSteerInbound {
+  inbound(frame: AcpStreamMessage, now = Date.now()): WireSteerInbound {
     const m = record(frame);
     if (typeof m.method === "string")
       return { swallow: false, watchFrame: frame, coreFrame: frame };
@@ -308,9 +327,8 @@ export class WireSteer {
     if (pending) {
       if (id === pending.wireId) {
         if (hasError(m)) {
-          clearTimeout(pending.timer);
           this.pending = undefined;
-          pending.resolve({ ok: false, error: safeSteerError(m.error) });
+          this.failReceipt(pending, safeSteerError(m.error));
           return { swallow: true };
         }
         // Out-of-order race: buffer until predecessor resolves so core never gets duplicates.
@@ -318,36 +336,27 @@ export class WireSteer {
         return { swallow: true };
       }
       if (id === pending.predecessorId) {
-        clearTimeout(pending.timer);
-        this.pending = undefined;
-        const errored = hasError(m);
         const stopReason = record(m.result).stopReason;
-        if (!errored && stopReason !== "cancelled") {
+        if (!hasError(m) && stopReason === "end_turn") {
+          if (!this.handoff(pending.sessionId, pending.predecessorId, pending.wireId, now))
+            throw new Error("Antigravity lost steer ownership; closing the session without resending.");
+          this.pending = undefined;
           this.ownerWireId = pending.wireId;
           const result: WireSteerInbound = {
             swallow: true,
-            handoff: {
-              sessionId: pending.sessionId,
-              fromId: pending.predecessorId,
-              toId: pending.wireId,
-            },
             synthetic: [syntheticUserBoundary(pending.sessionId)],
           };
-          pending.resolve({ ok: true, wireId: pending.wireId });
+          pending.resolve?.({ ok: true, wireId: pending.wireId });
           if (pending.earlySteerFrame)
             result.followUp = this.settleOwner(pending.earlySteerFrame);
           return result;
         }
         if (!pending.earlySteerFrame) this.ignoredIds.add(pending.wireId);
-        const coreFrame = this.rewriteId(frame, pending.corePromptId);
-        this.clearActive();
-        pending.resolve({
-          ok: false,
-          error: errored
-            ? "Active prompt failed during steer."
-            : "Active prompt was cancelled during steer.",
-        });
-        return { swallow: false, watchFrame: frame, coreFrame };
+        this.pending = undefined;
+        this.failReceipt(pending, stopReason === "cancelled"
+          ? "Active prompt was cancelled during steer."
+          : "Active prompt failed during steer.");
+        return this.settleOwner(frame);
       }
     }
 
@@ -358,10 +367,8 @@ export class WireSteer {
 
   close(error = "Antigravity connection is closed."): void {
     if (this.pending) {
-      const pending = this.pending;
-      clearTimeout(pending.timer);
+      this.failReceipt(this.pending, error);
       this.pending = undefined;
-      pending.resolve({ ok: false, error });
     }
     this.clearActive();
     this.ignoredIds.clear();
@@ -376,16 +383,22 @@ export class WireSteer {
 
   private rewriteId(frame: AcpStreamMessage, id: Id): AcpStreamMessage {
     const m = record(frame);
-    return m.id === id ? frame : ({ ...frame, id } as AcpStreamMessage);
+    if (m.id === id) return frame;
+    if (hasError(m)) {
+      // The SDK publishes RPC messages verbatim. Keep the numeric code, never
+      // the CLI's text, data or other fields that may echo the prompt.
+      const code = record(m.error).code;
+      const safeCode = typeof code === "number" && Number.isFinite(code) ? code : -32603;
+      return { jsonrpc: "2.0", id, error: {
+        code: safeCode, message: `Steered prompt failed (code ${safeCode}).`,
+      } } as AcpStreamMessage;
+    }
+    return { ...frame, id } as AcpStreamMessage;
   }
 
-  private cancelPending(error: string): void {
-    const pending = this.pending;
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    this.pending = undefined;
-    if (!pending.earlySteerFrame) this.ignoredIds.add(pending.wireId);
-    pending.resolve({ ok: false, error });
+  private failReceipt(pending: PendingSteer, error: string): void {
+    pending.resolve?.({ ok: false, error });
+    pending.resolve = undefined;
   }
 
   private clearActive(): void {

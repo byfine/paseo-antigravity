@@ -23,8 +23,6 @@ function harness(stall = 150) {
 for (const extra of [
   { name: "swarm_wait", rawInput: { since: 0 } },
   { title: "swarm_wait", rawInput: { since: 0 } },
-  { name: "post_message", rawInput: { text: "hello" } },
-  { title: "post_message", rawInput: { text: "hello" } },
   { name: "swarm", rawInput: { action: "add", name: "worker" } },
   { title: "swarm", rawInput: { action: "add", name: "worker" } },
 ]) {
@@ -42,6 +40,17 @@ for (const extra of [
     tool({ status: "completed", ...extra }, 10_003); // late echo cannot resurrect
     assert.deepEqual(w.check(10_151), {});
     assert.deepEqual(w.check(10_152), { stall: "next" });
+  });
+}
+
+for (const field of ["name", "title"]) {
+  test(`post_message identified by ${field} does not guard the turn after delivery`, () => {
+    const { w, tool } = harness();
+    tool({ [field]: "post_message", status: "in_progress", rawInput: { text: "hello" } }, 10);
+    assert.deepEqual(w.check(200), {});
+    tool({ status: "completed", rawOutput: "task id: quoted board text" }, 210);
+    assert.deepEqual(w.check(359), {});
+    assert.deepEqual(w.check(360), { stall: "turn" });
   });
 }
 
@@ -124,13 +133,13 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
         model: "fast",
         brief: " Implement feature ",
       },
-      output: { text: "Spawned" },
+      output: { text: "Spawned", members: [{ name: "worker-1" }] },
     }).detail,
     {
       type: "plain_text",
       icon: "bot",
       label: "Swarm: add worker-1",
-      text: "Action: add\nName: worker-1\nWorkspace: share\nModel: fast\n\nImplement feature\n\nSpawned",
+      text: "Action: add\nName: worker-1\nMembers: 1",
     },
   );
   assert.deepEqual(card({ name: "swarm", input: { action: "status" } }).detail, {
@@ -153,11 +162,11 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
 
   assert.deepEqual(
     card({ name: "post_message", input: { text: " Ready " }, output: "ok" }).detail,
-    { type: "plain_text", icon: "bot", label: "Post message", text: "Ready\n\nok" },
+    { type: "plain_text", icon: "bot", label: "Post message" },
   );
   assert.deepEqual(
     card({ name: "read_board", input: { channel: "dev", since: 0 }, output: { content: "[]" } }).detail,
-    { type: "plain_text", icon: "bot", label: "Read board", text: "Channel: dev\nSince: 0\n\n[]" },
+    { type: "plain_text", icon: "bot", label: "Read board", text: "Channel: dev\nSince: 0" },
   );
   assert.deepEqual(
     card({ name: "read_board", input: { since: "5" } }).detail,
@@ -165,7 +174,7 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
   );
   assert.deepEqual(
     card({ name: "swarm_wait", input: { since: 3, mentions_only: false }, output: "woke" }).detail,
-    { type: "plain_text", icon: "bot", label: "Wait for board", text: "Since: 3\nMentions only: false\n\nwoke" },
+    { type: "plain_text", icon: "bot", label: "Wait for board", text: "Since: 3\nMentions only: false" },
   );
   assert.deepEqual(
     card({ name: "swarm_wait", input: { since: "7" } }).detail,
@@ -181,9 +190,32 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
     assert.deepEqual(mcp.detail, { type: "unknown", input: { text: "x" }, output: null });
   }
 
-  // Failed output is clipped cleanly.
-  const large = "x".repeat(5000) + "TAIL";
-  const failed = card({ name: "post_message", status: "failed", input: { text: large }, output: { output: large } });
-  assert.equal(failed.detail?.type, "plain_text");
-  assert.ok(typeof failed.output === "string" && failed.output.length <= 4096 && !failed.output.includes("TAIL"));
+  assert.deepEqual(card({ title: "read_board", output: [{ text: "private" }] }).detail,
+    { type: "plain_text", icon: "bot", label: "Read board", text: "Messages: 1" });
+});
+
+test("board cards never echo posts, JSON lists, replies or tokens, even as failed row errors", () => {
+  const messages = [{ text: "Private board post", token: "SENSITIVE_TOKEN" }];
+  const json = JSON.stringify(messages);
+  const outputs: AcpToolCallSnapshot["output"][] = [
+    json, messages, { messages }, { members: messages }, { content: json },
+    { text: json }, { output: json }, "Private board post: SENSITIVE_TOKEN",
+  ];
+  for (const name of ["read_board", "swarm_wait", "post_message", "swarm"]) {
+    for (const status of ["completed", "failed"] as const) {
+      for (const output of outputs) {
+        const mapped = card({ name, status, title: json, input: {
+          action: json, name: json, channel: json, since: json, brief: json,
+          text: "Private board reply: SENSITIVE_TOKEN", workspace: json, model: json,
+        }, output });
+        assert.ok(mapped.detail?.type === "plain_text");
+        assert.ok(!mapped.detail.text?.includes(json));
+        assert.doesNotMatch(JSON.stringify(mapped), /Private board|SENSITIVE_TOKEN/);
+        assert.equal(mapped.input, null);
+        assert.equal(mapped.output, status === "failed" ? "Board operation failed." : null);
+      }
+    }
+  }
+  assert.deepEqual(card({ name: "swarm_wait", input: { channel: "dev" }, output: { messages } }).detail,
+    { type: "plain_text", icon: "bot", label: "Wait for board", text: "Channel: dev\nMessages: 1" });
 });

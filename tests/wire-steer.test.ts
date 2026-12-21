@@ -132,7 +132,7 @@ const makeCli = (mode: string, limits?: { startup: number; cancel: number; quiet
   );
 
 test("WireSteer state machine guards, outbound transitions, out-of-order race and cleanup", async () => {
-  const ws = new WireSteer();
+  const ws = new WireSteer(() => true);
   assert.equal(ws.canSteer("s", 1), false);
   assert.equal(ws.begin("s", [{ type: "text", text: "x" }]).ok, false);
 
@@ -158,14 +158,6 @@ test("WireSteer state machine guards, outbound transitions, out-of-order race an
   assert.deepEqual(await s1.promise, { ok: false, error: "Steer prompt rejected." });
   assert.equal(ws.canSteer("s", 0), true);
 
-  // writeFailed settles pending steer cleanly and swallows late wire reply.
-  const s2 = ws.begin("s", [], 500);
-  assert.equal(s2.ok, true);
-  s2.writeFailed();
-  s2.writeFailed(); // idempotent
-  assert.deepEqual(await s2.promise, { ok: false, error: "Failed to write steer prompt." });
-  assert.equal(ws.inbound({ jsonrpc: "2.0", id: s2.wireId, result: { stopReason: "end_turn" } } as AcpStreamMessage).swallow, true);
-
   // Outbound cancel for unrelated session leaves pending steer alive; matching session cancels it.
   const s3 = ws.begin("s", [], 500);
   assert.equal(s3.ok, true);
@@ -174,20 +166,26 @@ test("WireSteer state machine guards, outbound transitions, out-of-order race an
   ws.observeOutbound({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s" } } as AcpStreamMessage);
   assert.deepEqual(await s3.promise, { ok: false, error: "Session was cancelled during steer." });
 
-  // Outbound session/load cancels pending steer and clears active chain.
+  // Stop rejects the receipt but does not discharge the outstanding owner.
+  assert.equal(ws.begin("s", []).ok, false);
+  assert.equal(ws.check(Date.now() + 60_000), undefined); // Watch owns Stop
+  const handoff = ws.inbound({ jsonrpc: "2.0", id: 0, result: { stopReason: "end_turn" } } as AcpStreamMessage);
+  assert.equal(handoff.swallow, true);
+  const cancelled = ws.inbound({ jsonrpc: "2.0", id: s3.wireId, result: { stopReason: "cancelled" } } as AcpStreamMessage);
+  assert.deepEqual(cancelled.coreFrame, { jsonrpc: "2.0", id: 0, result: { stopReason: "cancelled" } });
+
+  // A reload or superseding prompt cannot silently discard an unresolved RPC.
+  ws.observeOutbound({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
   const s4 = ws.begin("s", [], 500);
   assert.equal(s4.ok, true);
   ws.observeOutbound({ jsonrpc: "2.0", id: 9, method: "session/load", params: { sessionId: "other" } } as AcpStreamMessage);
-  ws.observeOutbound({ jsonrpc: "2.0", id: 10, method: "session/load", params: { sessionId: "s" } } as AcpStreamMessage);
-  assert.deepEqual(await s4.promise, { ok: false, error: "Session reloaded during steer." });
-  assert.equal(ws.canSteer("s", 0), false);
-
-  // Outbound session/prompt supersedes an in-flight steer cleanly.
-  ws.observeOutbound({ jsonrpc: "2.0", id: 5, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
-  const s5 = ws.begin("s", [], 500);
-  assert.equal(s5.ok, true);
-  ws.observeOutbound({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
-  assert.deepEqual(await s5.promise, { ok: false, error: "Superseded by another prompt." });
+  const reload = ws.observeOutbound({ jsonrpc: "2.0", id: 10, method: "session/load", params: { sessionId: "s" } } as AcpStreamMessage);
+  assert.equal(reload, "Session reloaded during steer.");
+  const next = { jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage;
+  assert.match(ws.observeOutbound(next)!, /Superseded/);
+  ws.close(reload);
+  assert.deepEqual(await s4.promise, { ok: false, error: reload });
+  ws.observeOutbound(next);
   assert.equal(ws.canSteer("s", 6), true);
 
   // Unrelated inbound id passes through.
@@ -203,14 +201,68 @@ test("WireSteer state machine guards, outbound transitions, out-of-order race an
   assert.deepEqual(predCancel.coreFrame, { jsonrpc: "2.0", id: 6, result: { stopReason: "cancelled" } });
   assert.deepEqual(await s6.promise, { ok: false, error: "Active prompt was cancelled during steer." });
 
-  // Timeout after early steer frame does not leave stale ignoredId.
+  // Sleep rebases both the receipt deadline and the bounded reconciliation window.
   ws.observeOutbound({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
   const s7 = ws.begin("s", [], 15);
   assert.equal(s7.ok, true);
   assert.equal(ws.inbound({ jsonrpc: "2.0", id: s7.wireId, result: { stopReason: "end_turn" } } as AcpStreamMessage).swallow, true);
+  const now = Date.now() + 60_000;
+  ws.resume(new Watch().resume(now, now - 60_000));
+  assert.equal(ws.check(now + 14), undefined);
+  assert.equal(ws.check(now + 15), undefined);
   assert.deepEqual(await s7.promise, { ok: false, error: "Steer prompt timed out." });
-
+  assert.equal(ws.check(now + 5014), undefined);
+  assert.match(ws.check(now + 5015)!, /confirm steer ownership/);
   ws.close();
+});
+
+test("only a clean predecessor end_turn confirms a handoff", async () => {
+  for (const result of [{}, { stopReason: "max_tokens" }, { stopReason: "refusal" }, { stopReason: "max_turn_requests" }]) {
+    const ws = new WireSteer(() => assert.fail("unexpected handoff"));
+    ws.observeOutbound({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
+    const steer = ws.begin("s", []);
+    assert.ok(steer.ok);
+    const frame = { jsonrpc: "2.0", id: 1, result } as AcpStreamMessage;
+    assert.equal(ws.inbound(frame).coreFrame, frame);
+    assert.equal((await steer.promise).ok, false);
+    assert.ok(ws.inbound({ ...frame, id: steer.wireId } as AcpStreamMessage).swallow);
+  }
+});
+
+test("a failed watch handoff closes the transport rather than completing the wrong turn", async (t) => {
+  const transport = makeCli("slow-happy");
+  t.after(() => transport.close());
+  const writer = transport.stream.writable.getWriter();
+  const reader = transport.stream.readable.getReader();
+  transport.watch.startTurn("initial");
+  await writer.write({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
+  await readNext(reader);
+  const pending = transport.steerPrompt("s", []);
+  await Promise.resolve(); // let steerTail dispatch before retiring the watch owner
+  transport.watch.endTurn("initial");
+  await assert.rejects(reader.read(), /lost steer ownership/);
+  assert.equal((await pending).ok, false);
+  assert.equal(transport.usable, false);
+});
+
+test("queued steer cannot cross an SDK turn boundary even for the same native session", async (t) => {
+  const transport = makeCli("error");
+  t.after(() => transport.close());
+  const writer = transport.stream.writable.getWriter();
+  const reader = transport.stream.readable.getReader();
+  transport.watch.startTurn("initial");
+  await writer.write({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } } as AcpStreamMessage);
+  await readNext(reader);
+  const first = transport.steerPrompt("s", []);
+  const next = first.then(() => {
+    transport.watch.endTurn("initial");
+    transport.watch.startTurn("next");
+    transport.watch.turn!.nativeSessionId = "s";
+    assert.ok(transport.canWireSteer("s"));
+  });
+  const queued = transport.steerPrompt("s", []);
+  await next;
+  assert.deepEqual(await queued, { ok: false, error: "Wire steer is not available for this turn." });
 });
 
 test("transport happy-path chained double steer swallows predecessors, emits synthetic boundary and rewrites final id", async () => {
@@ -329,7 +381,7 @@ test("steer error leaves owner intact and swallows error without leaking raw mes
   }
 });
 
-test("steer timeout ignores late steer response and preserves original prompt reply", async () => {
+test("steer timeout retains an out-of-order terminal reply until ownership is confirmed", async () => {
   const t = makeCli("timeout-then-late");
   const writer = t.stream.writable.getWriter();
   const reader = t.stream.readable.getReader();
@@ -339,8 +391,10 @@ test("steer timeout ignores late steer response and preserves original prompt re
     await readNext(reader);
     const res = await t.steerPrompt("s", [{ type: "text", text: "slow" }], { timeoutMs: 30 });
     assert.deepEqual(res, { ok: false, error: "Steer prompt timed out." });
+    const boundary = await readNext(reader);
+    assert.equal(boundary.method, "session/update");
     const reply = await readNext(reader);
-    assert.deepEqual(reply, { jsonrpc: "2.0", id: 12, result: { stopReason: "end_turn", original: true } });
+    assert.deepEqual(reply, { jsonrpc: "2.0", id: 12, result: { stopReason: "end_turn", late: true } });
   } finally {
     writer.releaseLock();
     reader.releaseLock();
@@ -514,7 +568,7 @@ test("watch handoffPrompt invariants, cancel deadline after steer, and quiet int
 });
 
 test("toWireSteerBlocks handles commands, images, attachments, empty input, and capability gates", () => {
-  assert.equal(toWireSteerBlocks({ type: "message", content: [] }, ["prompt.image", "prompt.command"]), undefined);
+  assert.equal(toWireSteerBlocks({ type: "message", content: [] }, ["prompt.message"]), undefined);
   assert.equal(
     toWireSteerBlocks({ type: "command", name: "status", arguments: "brief" }, ["prompt.message"]),
     undefined,
@@ -543,7 +597,7 @@ test("toWireSteerBlocks handles commands, images, attachments, empty input, and 
           { type: "image", data: "AA==", mimeType: "image/png" },
         ],
       },
-      ["prompt.image"],
+      ["prompt.message", "prompt.image"],
     ),
     [
       { type: "text", text: "look" },
@@ -655,15 +709,11 @@ test("toWireSteerBlocks handles commands, images, attachments, empty input, and 
           mode: "uncommitted",
           comments: [],
         },
-        { type: "custom_unknown", foo: "bar" } as unknown as Extract<
-          Parameters<typeof toWireSteerBlocks>[0],
-          { type: "message" }
-        >["content"][number],
       ],
     },
     ["prompt.message"],
   );
-  assert.ok(attachments && attachments.length === 11);
+  assert.ok(attachments && attachments.length === 10);
   assert.match(String(attachments[0]?.text), /Uploaded file: a\.txt/);
   assert.match(String(attachments[1]?.text), /gitlab PR #7: Fix bug[\s\S]*Project: org\/repo[\s\S]*Base: main[\s\S]*Head: fix[\s\S]*Details/);
   assert.match(String(attachments[2]?.text), /github PR #8: Minimal PR/);
@@ -674,7 +724,12 @@ test("toWireSteerBlocks handles commands, images, attachments, empty input, and 
   assert.match(String(attachments[7]?.text), /github Issue #13: Legacy Issue[\s\S]*Issue body/);
   assert.match(String(attachments[8]?.text), /Paseo review attachment \(base\)[\s\S]*Base: main[\s\S]*>  -  3 \+x\(\)/);
   assert.match(String(attachments[9]?.text), /Paseo review attachment \(uncommitted\)/);
-  assert.equal(attachments[10]?.text, '{"type":"custom_unknown","foo":"bar"}');
+  assert.equal(toWireSteerBlocks({ type: "message", content: [
+    { type: "text", text: "known" }, { type: "custom_unknown", foo: "bar" } as never,
+  ] }, ["prompt.message"]), undefined);
+  assert.equal(toWireSteerBlocks({ type: "message", content: [
+    { type: "text", text: "known" },
+  ] }, ["prompt.steer"]), undefined);
 });
 
 test("back-to-back concurrent steerPrompt calls serialize cleanly and fail cleanly if predecessor cancels", async () => {
