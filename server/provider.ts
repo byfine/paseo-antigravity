@@ -383,6 +383,12 @@ export function provider(
         }
         for (const activity of activities.values()) {
           activity.observer?.setEnabled(values.enabled);
+          if (!values.enabled) {
+            activity.linkedCalls.clear();
+            // setEnabled(false) synchronously closes children. Drop even those
+            // terminal events if the host never saw the buffered opens.
+            if (!activity.readyEmitted) activity.buffered.length = 0;
+          }
         }
       });
       const cleanupSettings = () => {
