@@ -59,6 +59,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       .join("\\n");
     if (text.includes("HOLD_OPEN")) {
       activePromptId = m.id;
+      send({
+        method: "session/update",
+        params: {
+          sessionId: "nat-1",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "waiting" } },
+        },
+      });
       return;
     }
     send({ id: m.id, result: { stopReason: "end_turn" } });
@@ -109,6 +116,23 @@ test("sanitizeChatHistoryText neutralizes known slash commands only inside chat-
   assert.ok(historyPart.includes("https://example.com/teamwork"));
   assert.ok(historyPart.includes("/not-a-command"));
   assert.equal(userPart.trim(), "User prompt: /teamwork start now");
+});
+
+test("summary commands in Chinese prose are distinct from URLs, paths and extensions", () => {
+  const unchanged = [
+    "https://例子.测试/teamwork", "https://[::1]/teamwork", "https://host/?next=/plan",
+    "/项目/swarm", "/home/u/teamwork", "/swarm/board.jsonl", "/plan.中文", "/plan.４",
+  ].join(" ");
+  const input = `<chat-history-summary>${unchanged} 用/teamwork启动</chat-history-summary>`;
+  assert.equal(sanitizeChatHistoryText(input), input.replace("用/teamwork", "用／teamwork"));
+});
+
+test("PromptSanitizer leaves malformed blocks untouched", () => {
+  const frame = {
+    jsonrpc: "2.0", id: 1, method: "session/prompt",
+    params: { sessionId: "s1", prompt: [null] },
+  } as AcpStreamMessage;
+  assert.equal(new PromptSanitizer().sanitizeOutbound(frame), frame);
 });
 
 test("PromptSanitizer tracks available_commands_update per session and preserves unchanged references", () => {
@@ -205,25 +229,38 @@ test("PromptSanitizer tracks available_commands_update per session and preserves
 
 test("createTransport sanitizes chat-history-summary on both normal session/prompt and steerPrompt", async (t) => {
   const root = makeTempRoot("transport-sanitize-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let transport: ReturnType<typeof createTransport> | undefined;
+  t.after(async () => {
+    try {
+      await transport?.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
   const script = createEchoWireScript(root);
-  const transport = createTransport(
+  transport = createTransport(
     { command: process.execPath, args: [script], env: { PATH: process.env.PATH ?? "" } },
     { cwd: root, env: {} },
     () => {},
   );
-  // Registered after rmSync so LIFO closes the child before deleting root on Windows.
-  t.after(() => transport.close());
 
   const writer = transport.stream.writable.getWriter();
   const reader = transport.stream.readable.getReader();
 
   const waitForFrame = async (predicate: (frame: Record<string, unknown>) => boolean) => {
-    for (;;) {
-      const next = await reader.read();
-      assert.equal(next.done, false);
-      const frame = next.value as Record<string, unknown>;
-      if (predicate(frame)) return frame;
+    let timer: NodeJS.Timeout;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for frame: ${predicate}`)), 5000);
+    });
+    try {
+      for (;;) {
+        const next = await Promise.race([reader.read(), timeout]);
+        assert.equal(next.done, false);
+        const frame = next.value as Record<string, unknown>;
+        if (predicate(frame)) return frame;
+      }
+    } finally {
+      clearTimeout(timer!);
     }
   };
 
@@ -262,7 +299,10 @@ test("createTransport sanitizes chat-history-summary on both normal session/prom
       prompt: [{ type: "text", text: "HOLD_OPEN" }],
     },
   } as AcpStreamMessage);
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await waitForFrame((f) =>
+    f.method === "session/update" &&
+    (f.params as { update: { sessionUpdate: string } }).update.sessionUpdate === "agent_message_chunk",
+  );
 
   const steerRes = await transport.steerPrompt("nat-1", [
     {

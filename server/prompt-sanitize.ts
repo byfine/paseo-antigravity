@@ -16,8 +16,15 @@ const DEFAULT_SLASH_COMMANDS = [
 
 const DEFAULT_COMMAND_SET: ReadonlySet<string> = new Set(DEFAULT_SLASH_COMMANDS);
 const CHAT_HISTORY_BLOCK_RE = /<chat-history-summary>[\s\S]*?<\/chat-history-summary>/g;
-const SLASH_TOKEN_RE =
-  /(?<![A-Za-z0-9._~:/\\-])\/([A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])/g;
+// Consume URLs and multi-segment paths first. Only the command alternative
+// captures a name; a non-ASCII word next to a slash can still be prose.
+const URL_TOKEN = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`]+/;
+const PATH_TOKEN = /\/[\p{L}\p{M}\p{N}._~%+-]+\/[\p{L}\p{M}\p{N}._~%+\/-]*/u;
+const COMMAND_TOKEN = /(?<![A-Za-z0-9._~:/\\-])\/([A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?![A-Za-z0-9_/-]|\.[\p{L}\p{N}])/u;
+const SLASH_TOKEN_RE = new RegExp(
+  [URL_TOKEN.source, PATH_TOKEN.source, COMMAND_TOKEN.source].join("|"),
+  "gu",
+);
 const FULLWIDTH_SOLIDUS = "\uFF0F";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -37,8 +44,8 @@ export function sanitizeChatHistoryText(
 ): string {
   if (!text.includes("<chat-history-summary>")) return text;
   return text.replace(CHAT_HISTORY_BLOCK_RE, (block) =>
-    block.replace(SLASH_TOKEN_RE, (match, name: string) =>
-      knownCommands.has(name.toLowerCase()) ? `${FULLWIDTH_SOLIDUS}${name}` : match,
+    block.replace(SLASH_TOKEN_RE, (match, name: string | undefined) =>
+      name && knownCommands.has(name.toLowerCase()) ? `${FULLWIDTH_SOLIDUS}${name}` : match,
     ),
   );
 }
@@ -73,9 +80,10 @@ export class PromptSanitizer {
     const knownCommands = this.commandsBySession.get(sessionId) ?? DEFAULT_COMMAND_SET;
     let changed = false;
     const next = prompt.map((block) => {
-      if (block.type !== "text" || typeof block.text !== "string") return block;
-      const sanitized = sanitizeChatHistoryText(block.text, knownCommands);
-      if (sanitized === block.text) return block;
+      const record = asRecord(block);
+      if (record?.type !== "text" || typeof record.text !== "string") return block;
+      const sanitized = sanitizeChatHistoryText(record.text, knownCommands);
+      if (sanitized === record.text) return block;
       changed = true;
       return { ...block, text: sanitized };
     });
