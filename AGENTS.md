@@ -84,10 +84,11 @@ when behavior changes. Distinguish fixture evidence from actual host or device r
 
   ```sh
   pnpm check
+  pnpm check:release
   git diff --check
   ```
 
-- Until the aggregate check lands in phase C, its component checks are `pnpm typecheck`,
-  `pnpm test:coverage` and `pnpm test:coverage:current`.
+- `pnpm check` runs type checking and both SDK coverage suites. Before tagging, verify
+  the proposed version with `pnpm check:release --tag vX.Y.Z`; this creates no tag.
 - Review the diff and `git status`, including new files. Report failures, skips and
   unverified platforms explicitly. Do not deploy or publish as part of verification.

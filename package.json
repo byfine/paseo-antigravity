@@ -9,6 +9,8 @@
   "packageManager": "pnpm@10.33.2",
   "type": "module",
   "scripts": {
+    "check": "pnpm typecheck && pnpm test:coverage && pnpm test:coverage:current",
+    "check:release": "node scripts/check-release.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "node --import tsx --import ./tests/windows-helper.setup.ts --test tests/*.test.ts",
     "test:coverage": "node --enable-source-maps --import tsx --import ./tests/windows-helper.setup.ts --test --experimental-test-coverage --test-reporter=./scripts/coverage-reporter.mjs --test-coverage-include=\"index.server.ts\" --test-coverage-include=\"index.client.tsx\" --test-coverage-include=\"client/**/*.tsx\" --test-coverage-include=\"server/**/*.ts\" --test-coverage-include=\"shared/**/*.ts\" --test-coverage-include=\"client/messages.ts\" --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=92 tests/*.test.ts",
