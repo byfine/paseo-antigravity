@@ -41,11 +41,10 @@ jobs:
             BASE_SHA=HEAD~1
           fi
           git diff --check "$BASE_SHA" "$HEAD_SHA"
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
+      - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts
       - name: Check release metadata
