@@ -1,5 +1,18 @@
 # Better Paseo Antigravity validation
 
+## 0.16.0 release: engineering charter, Apache-2.0 license, architecture boundaries and full-source per-file coverage
+
+- Zero production behavior changes relative to `v0.15.1` (all 40 production source files under `index.server.ts`, `index.client.tsx`, `server/`, `client/`, and `shared/` are unchanged).
+- Full-source coverage and per-file floor (`scripts/coverage-reporter.mjs`, `tests/coverage-reporter.test.ts`, `package.json`): expanded both SDK coverage runs (`0.17.3` and `0.22.0`) to all 40 production files (adding `index.server.ts`, `index.client.tsx`, and `client/**/*.tsx`), preserving global minimums (95% lines / 90% branches / 92% functions) while enforcing exact 40-file completeness, fail-closed missing-event checks, and an 80% per-file line floor (with a named 70% POSIX floor for `server/windows-job.ts`; 80% on Windows). `--enable-source-maps` is intentionally omitted because Node `24.24.0` + `tsx` throws `ERR_SOURCE_MAP_CORRUPT` across parallel `node --test` coverage workers (`51040500198`, `51040500178`).
+- Automated boundary and listing enforcement (`tests/architecture.test.ts`, `tests/manifest.test.ts`): static TypeScript AST + transpiled runtime dual-graph checks verify zero cycles (Tarjan SCC), strict `server/`/`client/`/`shared/` isolation, root entry-point limits, no HTML/DOM usage in client code or `tsconfig*.json`, asset path containment, and bilingual `OVERVIEW*.md` install-command and JSON validation.
+- Engineering charter, licensing, toolchain, CI, and release checks: added `AGENTS.md`, root `LICENSE` (Apache-2.0, retaining `LICENSE-Paseo`), `.node-version` (`24`), pinned `packageManager` (`pnpm@10.33.2`) and `engines.node` (`>=24`), expanded `.gitignore`, minimal-permission CI workflows (`permissions: contents: read`, `persist-credentials: false`, `main` push + PR triggers, Ubuntu commit-range `git diff --check`), `pnpm check`, and read-only `scripts/check-release.mjs` (`tests/check-release.test.ts`), plus added tests for registered Swarm surfaces, settings revisions/reloads, and `quoteWindowsArg`.
+- Automated checks passed on Ubuntu, macOS, and Windows GitHub Actions (Node `24.24.0`, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, and Ubuntu whitespace check; CI runs `51041864398` and `51041864498`). macOS local runs skipped 10 Windows-only tests. These are offline fixture checks, not live-account or interactive desktop/mobile UI validation.
+
+| SDK | Passed | Failed | Lines | Branches | Functions | Per-file gate |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 0.17.3 | 1085 | 0 | 98.91% | 93.07% | 96.26% | 40/40 (lowest `server/windows-job.ts` 86.90%) |
+| 0.22.0 | 1127 | 0 | 98.94% | 93.09% | 96.46% | 40/40 (lowest `server/windows-job.ts` 86.90%) |
+
 ## 0.15.1 release: chat-history slash neutralization and local-activity hardening (#27, #28)
 
 - Pure ACP transport sanitization (`server/prompt-sanitize.ts`, `server/transport.ts`): tracks advertised commands from inbound `available_commands_update` frames per native session (plus built-in fallback commands) and replaces standalone known slash commands inside `<chat-history-summary>...</chat-history-summary>` blocks with fullwidth solidus (`／`) on both normal `session/prompt` and wire `steerPrompt`, without reading local session files or adding settings/UI. Leaves text outside the block, URLs (including Unicode domains, IPv6, and query parameters), multi-segment POSIX/Unicode paths, Unicode filename extensions, non-text blocks, and malformed block entries untouched.
