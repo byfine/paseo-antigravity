@@ -26,7 +26,7 @@ Scope, workspace directory and `force` are deliberately not part of this shared 
 
 Sharing is deliberately limited to this launch shape:
 
-- Absolute executable path with basename `agy`.
+- Absolute executable path with basename `agy` (exact on POSIX; Windows accepts `agy` or `agy.exe` case-insensitively). Batch shims such as `agy.cmd` retain per-target discovery.
 - First argument `acp`.
 - Remaining arguments are bare `--disable-telemetry`, `--disable_telemetry`, `--stdio`, `--sandbox` or `--dangerously-skip-permissions` switches, or there are no remaining arguments.
 
@@ -34,7 +34,7 @@ The filename is a convention for the supported official CLI, not binary authenti
 
 Missing launch information, relative executable paths, differently named binaries, wrapper/interpreter prefixes, unknown flags, custom agents, settings/data-directory overrides and even `--flag=true` forms all return `undefined`. Paseo then retains its original per-target discovery. Absolute custom path arguments also fall back: this first implementation intentionally does not parse arbitrary CLI arguments.
 
-Known single-path environment overrides must be absolute when nonempty: `HOME`, `USERPROFILE`, XDG config/data/cache/state homes, `GEMINI_HOME`, `GEMINI_CLI_HOME`, `ANTIGRAVITY_HOME`, `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_CONFIG`, and the certificate-file variables listed in the helper. If present, every entry of `PATH`, `SSL_CERT_DIR`, `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` must be absolute; relative or empty entries disable sharing. A trailing colon in `PATH` therefore conservatively retains per-target discovery. These guards cover known path overrides, not arbitrary wrapper semantics or every possible future CLI configuration mechanism.
+Known single-path environment overrides must be absolute when nonempty: `HOME`, `USERPROFILE`, XDG config/data/cache/state homes, `GEMINI_HOME`, `GEMINI_CLI_HOME`, `ANTIGRAVITY_HOME`, `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_CONFIG`, and the certificate-file variables listed in the helper. If present, every entry of `PATH`, `SSL_CERT_DIR`, `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` must be absolute; relative or empty entries disable sharing. A trailing `PATH` separator (`:` on POSIX, `;` on Windows) therefore retains per-target discovery. On Windows, path variable names are checked case-insensitively. Both the executable and environment paths must include a drive root or UNC share; paths such as `\profiles\p` depend on the current drive. These guards cover known path overrides, not arbitrary wrapper semantics or every possible future CLI configuration mechanism.
 
 The assumption that ordinary catalogs are directory-independent follows the current official CLI's user-level settings and Paseo 0.18.2's default ACP catalog sharing. Workspace commands, skills, rules and MCP tools are not catalog fields. They continue to load in actual sessions with the original workspace directory. A future CLI with workspace-local model/mode defaults requires re-evaluating this assumption.
 

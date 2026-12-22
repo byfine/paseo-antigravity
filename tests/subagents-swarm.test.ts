@@ -358,6 +358,61 @@ test("createAntigravityActivityObserver skips wrap, missing launch, unsafe id, a
   );
 });
 
+test("idle worker polls back off, reset for transcript, tools and turn end, and stay fast while busy", async t => {
+  const ws = await makeWorkspace("idle-poll");
+  const members = (phase: string) => writeSwarmJson(swarmFile(ws.appDataDir, "root", "members.json"), {
+    members: { worker: { conversation_id: "child", phase } },
+  });
+  await members("waiting");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const lastDelay = () => timers.mock.calls.at(-1)?.arguments[1];
+  const observer = createAntigravityActivityObserver({
+    sessionId: "parent", nativeSessionId: "root", history: "skip",
+    cwd: ws.cwd, launch: ws.launch, emit: () => {},
+  }, { enabled: () => true, pollIntervalMs: 10, idlePollMaxMs: 35 })!;
+  t.after(() => observer.onClose());
+  await observer.onReady();
+  assert.equal(lastDelay(), 10);
+  const poll = async (ms: number, expected: number) => {
+    const count = timers.mock.callCount();
+    t.mock.timers.tick(ms);
+    // Filesystem completion is real; only timer delivery is virtual.
+    const deadline = Date.now() + 3000;
+    while (timers.mock.callCount() === count && Date.now() < deadline)
+      await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(timers.mock.callCount(), count + 1);
+    assert.equal(lastDelay(), expected);
+  };
+  await poll(10, 20);
+  await poll(20, 35);
+  await poll(35, 35);
+  await appendJsonl(transcriptFile(ws.appDataDir, "root"), [{ type: "GENERIC" }]);
+  await poll(35, 10);
+  await poll(10, 20);
+  observer.onToolCall(makeToolCall({ id: "plain", name: "read_file" }));
+  assert.equal(lastDelay(), 10);
+  await poll(10, 10);
+  await poll(10, 20);
+  observer.onTurnEnd({ turnId: "turn", state: "completed" });
+  assert.equal(lastDelay(), 10);
+  await poll(0, 10); // immediate queued poll, no clock advance
+  await poll(10, 20);
+  await members("working");
+  await poll(20, 10);
+  await poll(10, 10);
+  await members("waiting");
+  await poll(10, 10);
+  await poll(10, 20);
+  observer.onToolCall(makeToolCall({ id: "board", name: "swarm" }));
+  await poll(0, 10);
+  await poll(10, 10);
+  await observer.onClose();
+  const count = timers.mock.callCount();
+  t.mock.timers.tick(1000);
+  assert.equal(timers.mock.callCount(), count);
+});
+
 test("teamwork invoke_subagent, nested child, send_message wake, manage_subagents, idle notice, and define_subagent redaction", async (t) => {
   const ws = await makeWorkspace("teamwork");
   const events: ActivityObserverEvent[] = [];

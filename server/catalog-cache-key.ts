@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { basename, delimiter, isAbsolute } from "node:path";
+import { isAbsolute, posix, win32 } from "node:path";
 import type { ProviderLaunch, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { modeMetadataFingerprint } from "./vendor";
 
@@ -14,21 +14,25 @@ const switches = new Set([
   "--sandbox",
   "--dangerously-skip-permissions",
 ]);
-const pathVariables = [
+const pathVariables = new Set([
   "HOME", "USERPROFILE",
   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
   "GEMINI_HOME", "GEMINI_CLI_HOME", "ANTIGRAVITY_HOME",
   "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
   "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
   "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
-];
-const pathListVariables = ["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"];
+]);
+const pathListVariables = new Set(["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"]);
+
+// win32.isAbsolute also accepts paths rooted on the current drive.
+const windowsAbsolute = (path: string) => /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(path);
 
 export const invalidCatalogCwd = "Catalog workspace directory is unavailable.";
 
 /** A host-owned cache identity, not a second cache or an authentication check. */
 export function createCatalogCacheKey(
   providerId = "better-paseo-antigravity",
+  platform = process.platform,
 ): NonNullable<ProviderRegistration["getCatalogCacheKey"]> {
   return async (target) => {
     // Check even warm hits, forced refreshes and unshared wrapper launches.
@@ -39,32 +43,35 @@ export function createCatalogCacheKey(
           !(await stat(cwd).catch(() => undefined))?.isDirectory())
         throw new Error(invalidCatalogCwd);
     }
-    return catalogDigest(providerId, target.launch);
+    return catalogDigest(providerId, platform, target.launch);
   };
 }
 
-function catalogDigest(providerId: string, launch?: ProviderLaunch): string | undefined {
-  if (!launch || !isAbsolute(launch.command) || basename(launch.command) !== "agy" ||
+function catalogDigest(providerId: string, platform: NodeJS.Platform, launch?: ProviderLaunch): string | undefined {
+  const windows = platform === "win32";
+  const paths = windows ? win32 : posix;
+  const absolute = windows ? windowsAbsolute : posix.isAbsolute;
+  if (!launch || !absolute(launch.command) ||
+      !(windows ? /^agy(?:\.exe)?$/i : /^agy$/).test(paths.basename(launch.command)) ||
       launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
     return undefined;
 
   // Equal relative paths can refer to different files in different workspaces.
   // Empty single-path overrides use CLI/runtime defaults; path lists containing
   // empty or relative entries conservatively retain the old per-target behavior.
-  for (const name of pathVariables) {
-    const value = launch.env[name];
-    if (value && !isAbsolute(value)) return undefined;
-  }
-  for (const name of pathListVariables) {
-    const value = launch.env[name];
-    if (value !== undefined && value.split(delimiter).some(part => !isAbsolute(part)))
+  const env = Object.entries(launch.env);
+  for (const [name, value] of env) {
+    const variable = windows ? name.toUpperCase() : name;
+    if (pathVariables.has(variable) && value && !absolute(value)) return undefined;
+    if (pathListVariables.has(variable) && value !== undefined &&
+        value.split(paths.delimiter).some(part => !absolute(part)))
       return undefined;
   }
 
   // Include ALL env values (not an authentication-variable allowlist). Sort by
   // code unit rather than locale; preserve argv order. Never return/log raw
   // credentials, paths or arguments. No filesystem reads or CLI probes here.
-  const env = Object.entries(launch.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  env.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   const digest = createHash("sha256")
     .update(JSON.stringify([`${providerId}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args, env]))
     .digest("hex");

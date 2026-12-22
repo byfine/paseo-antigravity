@@ -48,7 +48,7 @@ export function decodeNativeSessionId(agent: unknown): string | undefined {
   return undefined;
 }
 
-function waitForNextPoll(ms: number, signal: AbortSignal): Promise<void> {
+function waitForNextPoll(ms: number | undefined, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const onDone = () => {
@@ -56,8 +56,8 @@ function waitForNextPoll(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", onDone);
       resolve();
     };
-    const timer = setTimeout(onDone, ms);
-    timer.unref?.();
+    const timer = ms === undefined ? undefined : setTimeout(onDone, ms);
+    timer?.unref?.();
     signal.addEventListener("abort", onDone, { once: true });
   });
 }
@@ -92,6 +92,7 @@ export interface SwarmWatchHandlerDeps {
   isEnabled: () => boolean;
   onEnabledChange?: (listener: () => void) => () => void;
   pollIntervalMs?: number;
+  idlePollMaxMs?: number;
   foreignPollIntervalMs?: number;
   targetRefreshIntervalMs?: number;
   readState?: typeof readSwarmBoardState;
@@ -99,6 +100,7 @@ export interface SwarmWatchHandlerDeps {
 
 export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
   const pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const idleMax = Math.max(pollIntervalMs, deps.idlePollMaxMs ?? Math.min(3_000, pollIntervalMs * 6));
   const foreignPollIntervalMs = deps.foreignPollIntervalMs ?? DEFAULT_FOREIGN_POLL_INTERVAL_MS;
   const targetRefreshIntervalMs = deps.targetRefreshIntervalMs ?? DEFAULT_TARGET_REFRESH_INTERVAL_MS;
   const readState = deps.readState ?? readSwarmBoardState;
@@ -110,13 +112,20 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
     let generation = 0;
     let controller = new AbortController();
     let signal = AbortSignal.any([context.signal, controller.signal]);
+    let watching = AbortSignal.any([signal, deps.registry.revisionSignal]);
     let target: ResolvedSwarmTarget | null = null;
     let lastResolvedAt = 0;
     let revision = deps.registry.revision;
     let cache: SwarmStateCache = {};
     let hasSnapshot = false;
     let lastSerialized: string | undefined;
+    let delay = pollIntervalMs;
+    const nextDelay = (idle: boolean) => {
+      delay = idle ? Math.min(idleMax, delay * 2) : pollIntervalMs;
+      return delay;
+    };
     const reset = () => {
+      delay = pollIntervalMs;
       target = null;
       lastResolvedAt = 0;
       cache = {};
@@ -129,17 +138,21 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       reset();
       controller = new AbortController();
       signal = AbortSignal.any([context.signal, controller.signal]);
+      watching = AbortSignal.any([signal, deps.registry.revisionSignal]);
     });
 
-    const pushIfChanged = async (event: SwarmWatchEvent, current: () => boolean): Promise<void> => {
-      if (!current()) return;
+    const pushIfChanged = async (event: SwarmWatchEvent, current: () => boolean): Promise<boolean> => {
+      if (!current()) return false;
       const serialized = JSON.stringify(event);
-      if (serialized === lastSerialized) return;
+      if (serialized === lastSerialized) return true;
       try {
         await context.push(event);
-        if (current()) lastSerialized = serialized;
+        if (!current()) return false;
+        lastSerialized = serialized;
+        return true;
       } catch {
         // Subscription may close concurrently while pushing.
+        return false;
       }
     };
 
@@ -185,17 +198,22 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
         const gen = generation;
         const rev = deps.registry.revision;
         const enabled = deps.isEnabled();
-        const activeSignal = signal;
-        const current = () => gen === generation && !activeSignal.aborted &&
-          rev === deps.registry.revision && enabled === deps.isEnabled();
         if (rev !== revision) {
           reset();
           revision = rev;
+          watching = AbortSignal.any([signal, deps.registry.revisionSignal]);
         }
+        const activeSignal = enabled ? watching : signal;
+        const current = () => gen === generation && !activeSignal.aborted &&
+          rev === deps.registry.revision && enabled === deps.isEnabled();
+        if (!enabled && target) reset();
+        const previous = lastSerialized;
         if (!enabled) {
-          if (target) reset();
-          await pushIfChanged({ status: "disabled" }, current);
-          await waitForNextPoll(pollIntervalMs, activeSignal);
+          const delivered = await pushIfChanged({ status: "disabled" }, current);
+          if (!current()) continue;
+          const interval = delivered && deps.onEnabledChange
+            ? undefined : nextDelay(delivered && previous === lastSerialized);
+          await waitForNextPoll(interval, activeSignal);
           continue;
         }
 
@@ -216,7 +234,9 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
             cache = {};
             hasSnapshot = false;
             await pushIfChanged({ status: "inactive" }, current);
-            await waitForNextPoll(resolved.kind === "foreign" ? foreignPollIntervalMs : pollIntervalMs, activeSignal);
+            if (!current()) continue;
+            const interval = nextDelay(previous === lastSerialized);
+            await waitForNextPoll(resolved.kind === "foreign" ? foreignPollIntervalMs : interval, activeSignal);
             continue;
           }
         }
@@ -242,7 +262,10 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
           hasSnapshot = !!snapshot;
           await pushIfChanged(snapshot ? { status: "active", snapshot } : { status: "inactive" }, current);
         }
-        await waitForNextPoll(pollIntervalMs, activeSignal);
+        if (!current()) continue;
+        const idle = snapshot !== undefined && !snapshot?.members.some(m => m.phase === "working") &&
+          !snapshot?.subagents.some(s => s.status === "running");
+        await waitForNextPoll(nextDelay(idle && previous === lastSerialized), activeSignal);
       }
     } finally {
       unsubscribe?.();

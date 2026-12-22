@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -13,9 +13,9 @@ import { DEFAULT_PROVIDER_ID } from "../server/provider-config.ts";
 const CUSTOM_PROVIDER_ID = "better-paseo-antigravity-work";
 
 const launch: ProviderLaunch = {
-  command: "/opt/bin/agy",
+  command: resolve("/opt/bin/agy"),
   args: ["acp", "--disable-telemetry"],
-  env: { HOME: "/home/fixture", PATH: "/usr/bin:/bin" },
+  env: { HOME: resolve("/home/fixture"), PATH: [resolve("/usr/bin"), resolve("/bin")].join(delimiter) },
 };
 const key = (overrides: Partial<ProviderLaunch> = {}) =>
   getCatalogCacheKey({ scope: "global", launch: { ...launch, ...overrides } });
@@ -71,13 +71,13 @@ test("provider exposes the shared catalog identity on its outer registration", a
 test("mode metadata invalidates old catalogs while custom providers stay isolated", async () => {
   const input = {
     scope: "global" as const,
-    launch: { ...launch, env: { Z: "fixture", HOME: "/home/fixture" } },
+    launch: { ...launch, env: { Z: "fixture", HOME: launch.env.HOME } },
   };
   const legacy = "v1:f1402e57dd616fbbe824bc44542f055fc13656ed9a4c44b318a73759b8bacc0f";
   assert.match(modeMetadataFingerprint, /^[a-f0-9]{12}$/);
   const historical = "v1:" + createHash("sha256").update(JSON.stringify([
     `${DEFAULT_PROVIDER_ID}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args,
-    [["HOME", "/home/fixture"], ["Z", "fixture"]],
+    [["HOME", launch.env.HOME], ["Z", "fixture"]],
   ])).digest("hex");
   assert.notEqual(historical, legacy);
   assert.equal(await getCatalogCacheKey(input), historical);
@@ -114,11 +114,11 @@ test("environment order is irrelevant and inputs are not mutated", async () => {
 test("all launch dimensions, arbitrary env and argv order separate catalogs", async () => {
   const expected = await key();
   const changed: Partial<ProviderLaunch>[] = [
-    { command: "/another/bin/agy" },
+    { command: resolve("/another/bin/agy") },
     { args: ["acp"] },
     { args: ["acp", "--disable-telemetry", "--sandbox"] },
-    { env: { ...launch.env, HOME: "/another/home" } },
-    { env: { ...launch.env, PATH: "/other/bin" } },
+    { env: { ...launch.env, HOME: resolve("/another/home") } },
+    { env: { ...launch.env, PATH: resolve("/other/bin") } },
     { env: { PATH: launch.env.PATH } },
     { env: { ...launch.env, SSH_CONNECTION: "fixture ssh" } },
     { env: { ...launch.env, GEMINI_API_KEY: "fixture-not-a-real-key" } },
@@ -147,6 +147,37 @@ test("opaque identity contains no raw credentials, paths, variable names or argu
   assert.match(actual, /^v1:[a-f0-9]{64}$/);
   for (const text of [launch.command, ...launch.args, ...Object.keys(env), ...Object.values(env)])
     assert.ok(!actual.includes(text));
+});
+
+test("Windows shares official CLI names, never batch shims; POSIX requires exact agy", async () => {
+  const windows = createCatalogCacheKey(undefined, "win32");
+  const posix = createCatalogCacheKey(undefined, "linux");
+  for (const name of ["agy", "AGY", "agy.exe", "AGY.EXE", "agy.cmd", "AGY.BAT"]) {
+    const target = (command: string) => ({ scope: "global" as const, launch: { ...launch, command, env: {} } });
+    const result = await windows(target(`C:\\bin\\${name}`));
+    if (["agy.cmd", "AGY.BAT"].includes(name)) assert.equal(result, undefined);
+    else assert.match(result!, /^v1:[a-f0-9]{64}$/);
+    assert.equal(!!await posix(target(`/bin/${name}`)), name === "agy");
+  }
+});
+
+test("Windows catalog paths require a drive root or UNC share, including mixed-case env keys", async () => {
+  const windows = createCatalogCacheKey(undefined, "win32");
+  const digest = (env: Record<string, string>, command = "C:\\bin\\agy.exe") =>
+    windows({ scope: "global", launch: { ...launch, command, env } });
+  for (const path of ["\\profiles\\p", "/profiles/p", "C:profiles\\p", "relative", "\\\\server"]) {
+    for (const name of ["Home", "antigravity_home", "UserProfile"])
+      assert.equal(await digest({ [name]: path }), undefined, name);
+    assert.equal(await digest({ Path: "D:\\bin;" + path }), undefined);
+    assert.equal(await digest({ PATH: "D:\\bin", Path: path }), undefined);
+  }
+  for (const command of ["\\bin\\agy.exe", "/bin/agy", "D:bin\\agy"])
+    assert.equal(await digest({}, command), undefined);
+  for (const command of ["C:/bin/agy", "\\\\server\\share\\agy.exe"])
+    assert.match((await digest({ Path: "C:\\bin;D:/bin", Home: "\\\\server\\share", antigravity_home: "E:\\data" }, command))!,
+      /^v1:[a-f0-9]{64}$/);
+  const posix = createCatalogCacheKey(undefined, "linux");
+  assert.ok(await posix({ scope: "global", launch: { command: "/bin/agy", args: ["acp"], env: { Home: "relative" } } }));
 });
 
 test("missing, relative and nonstandard executables do not share discovery", async () => {
@@ -184,7 +215,7 @@ for (const name of [
   test(`relative ${name} retains target-scoped discovery`, async () => {
     for (const value of [".", "..", "./local", "local/file", "~/config", " "])
       assert.equal(await key({ env: { ...launch.env, [name]: value } }), undefined);
-    for (const value of ["/absolute/path", ""])
+    for (const value of [resolve("/absolute/path"), ""])
       assert.match((await key({ env: { ...launch.env, [name]: value } }))!, /^v1:[a-f0-9]{64}$/);
   });
 }
@@ -192,10 +223,10 @@ for (const name of [
 for (const name of ["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"]) {
   test(`${name} checks every path-list entry, including empty entries`, async () => {
     // Entries are split on the platform delimiter, as the code under test does.
-    const d = delimiter;
-    for (const value of ["", ".", "relative", `/absolute${d}relative`, `/absolute${d}`, `${d}/absolute`, `/absolute${d}${d}/other`])
+    const d = delimiter, a = resolve("/absolute"), b = resolve("/other");
+    for (const value of ["", ".", "relative", `${a}${d}relative`, `${a}${d}`, `${d}${a}`, `${a}${d}${d}${b}`])
       assert.equal(await key({ env: { ...launch.env, [name]: value } }), undefined);
-    assert.match((await key({ env: { ...launch.env, [name]: `/absolute${d}/other` } }))!, /^v1:[a-f0-9]{64}$/);
+    assert.match((await key({ env: { ...launch.env, [name]: `${a}${d}${b}` } }))!, /^v1:[a-f0-9]{64}$/);
     const env = { ...launch.env };
     delete env[name];
     assert.match((await key({ env }))!, /^v1:[a-f0-9]{64}$/);

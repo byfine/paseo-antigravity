@@ -1,5 +1,27 @@
 # Better Paseo Antigravity validation
 
+## 0.16.1 release: Windows compatibility & helper hardening, long-session cleanup, idle backoff and dual-SDK type checks
+
+- Windows compatibility and Job Object helper hardening (`server/windows-job.ts`, `server/catalog-cache-key.ts`, `server/usage.ts`):
+  - `server/windows-job.ts`: stores compiled Job Object helpers under a canonicalized user cache root (`LOCALAPPDATA`, profile `.cache`, or temp fallback), rejects symlinks/reparse points inside the plugin-owned cache path, verifies PE header and SHA-256 sidecar before reuse, reclaims stale empty lock directories while preventing displaced compilers from publishing or removing a replacement lock, and wraps trusted `.cmd`/`.bat` shims via `cmd.exe /e:on /v:off /d /s /c` with injection-safe quoting (failing closed on `\"` and control characters).
+  - `server/catalog-cache-key.ts`: recognizes `agy` and `agy.exe` (case-insensitively) on Windows while keeping `.cmd`/`.bat` shims on per-target discovery, matches path environment variables case-insensitively on Windows, and requires fully qualified drive-root or UNC paths (rejecting drive-relative `\...` paths).
+  - `server/usage.ts`: falls back through non-empty `ANTIGRAVITY_HOME`, `HOME`, `USERPROFILE`, and `homedir()` for `accountKey(env)`.
+- Long-session resource cleanup, idle polling backoff and UI clipping (`server/meta-tool-calls.ts`, `server/watch.ts`, `server/subagents.ts`, `server/swarm-subscription.ts`, `server/session-registry.ts`, `client/swarm-board-panel.tsx`):
+  - `MetaToolCalls` separates active pending calls from retired terminal identities (FIFO-capped at 4,096 without `input`), releasing completed tool payloads while preserving sparse approval restoration and lasting-option filtering across 4,096+ completed calls.
+  - `Watch` demotes ended-turn `messages` entries to `"retired"` so old `Turn` objects are released while retaining late-echo protection.
+  - `local-activity` worker polling and Swarm Board subscriptions back off exponentially to 3 seconds when unchanged and idle, resetting immediately on tool/turn/settings/registry changes; a disabled board waits without a polling timer once the `disabled` notification has been delivered (retrying if delivery fails).
+  - `clipText` in `client/swarm-board-panel.tsx` strips trailing lone UTF-16 high surrogates before appending `…`.
+- Dual-SDK engineering guardrails and release hygiene (`tsconfig.sdk-current.json`, `tsconfig.client.sdk-current.json`, `package.json`, `tests/sdk-current/register.ts`, `tests/sdk-current/package.json`, `tests/architecture.test.ts`, `OVERVIEW*.md`, `README.md`, `CHANGELOG.md`, `.github/ISSUE_TEMPLATE/config.yml`):
+  - `pnpm typecheck` now checks both server and client against SDK `0.17.3` and SDK `0.22.0`; `tests/sdk-current/register.ts` also redirects `/client` and `/client/ui`; coverage includes `client/**/*.ts`; `tests/sdk-current` overrides `i18next` to `>=26.3.4` (`27.2.16`) to resolve Dependabot #1; documentation lists all four settings documents (including `local-activity`); test paths in `tests/prompt-sanitize.test.ts` are neutralized.
+- Automated checks passed on Ubuntu (`51080653991`) and Windows (`51080653528`) GitHub Actions (Node 24, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `pnpm check:release`, and `git diff --check`), plus local macOS runs. Ubuntu/macOS runs skipped 11 Windows-only tests; Windows runs skipped 12 (`0.17.3`) / 13 (`0.22.0`) POSIX-only tests while running real PowerShell `Add-Type`, native `gcc` pipe fixtures, and trusted `.cmd` shim Job Object tests. These are offline fixture checks, not live-account or interactive desktop/mobile UI validation.
+
+| Platform / SDK | Passed | Failed | Skipped | Lines | Branches | Functions | Per-file gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Ubuntu / 0.17.3 | 1112 | 0 | 11 | 98.90% | 93.05% | 96.44% | 40/40 (lowest `server/windows-job.ts` 89.73%) |
+| Ubuntu / 0.22.0 | 1154 | 0 | 11 | 98.94% | 93.11% | 96.64% | 40/40 (lowest `server/windows-job.ts` 89.73%) |
+| Windows / 0.17.3 | 1111 | 0 | 12 | 99.05% | 93.20% | 96.65% | 40/40 (lowest `client/swarm-pill.tsx` 96.64%) |
+| Windows / 0.22.0 | 1152 | 0 | 13 | 99.10% | 93.20% | 96.85% | 40/40 (lowest `client/swarm-pill.tsx` 96.64%) |
+
 ## 0.16.0 release: engineering charter, Apache-2.0 license, architecture boundaries and full-source per-file coverage
 
 - Zero production behavior changes relative to `v0.15.1` (all 40 production source files under `index.server.ts`, `index.client.tsx`, `server/`, `client/`, and `shared/` are unchanged).

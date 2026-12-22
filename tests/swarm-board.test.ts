@@ -371,6 +371,126 @@ const snapshot = {
   members: [], board: [], subagents: [], totalBoardCount: 0, boardTruncated: false, updatedAt: "now",
 };
 
+test("disabled board sleeps without a timer, idle polls back off and registry or settings wake immediately", async t => {
+  const registry = new SessionRegistry();
+  const register = (id: string) => registry.register("live", { providerId, nativeSessionId: id, cwd: "/", appDataDir: "/dir" });
+  register("first");
+  const controller = new AbortController();
+  const events: SwarmWatchEvent[] = [];
+  let enabled = false, checks = 0, wake!: () => void;
+  const reads: string[] = [];
+  let state: Awaited<ReturnType<typeof readSwarmBoardState>> = null;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const handler = createSwarmWatchHandler({
+    registry, isEnabled: () => { checks++; return enabled; },
+    onEnabledChange: callback => { wake = callback; return () => {}; },
+    pollIntervalMs: 10, idlePollMaxMs: 35,
+    readState: async (_, id) => { reads.push(id); return state; },
+  });
+  const running = handler({ agentId: "a" }, fakeContext(async () =>
+    ({ provider: providerId, runtimeInfo: { sessionId: "live" } }), events, controller.signal));
+  t.after(async () => { controller.abort(); await running; });
+  const advance = async (ms: number, expected?: number) => {
+    const count = timers.mock.callCount();
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(timers.mock.callCount(), count + Number(expected !== undefined));
+    if (expected !== undefined) assert.equal(timers.mock.calls.at(-1)?.arguments[1], expected);
+  };
+  await advance(0);
+  assert.deepEqual(events, [{ status: "disabled" }]);
+  const initial = checks;
+  await advance(10000);
+  assert.equal(checks, initial);
+  enabled = true;
+  wake();
+  await advance(0, 10);
+  await advance(10, 20);
+  await advance(20, 35);
+  assert.deepEqual(events.at(-1), { status: "inactive" });
+  state = snapshot;
+  await advance(35, 10);
+  await advance(10, 20);
+  await advance(20, 35);
+  await advance(35, 35);
+  register("second");
+  await advance(0, 10);
+  assert.equal(reads.at(-1), "second");
+  state = { ...snapshot, members: [{ name: "a", phase: "working", conversationId: "child", killed: false }] };
+  await advance(10, 10);
+  await advance(10, 10);
+  state = { ...snapshot, subagents: [{ conversationId: "child", status: "running" }] };
+  await advance(10, 10);
+  await advance(10, 10);
+  state = snapshot;
+  await advance(10, 10);
+  await advance(10, 20);
+  enabled = false;
+  wake();
+  await advance(0);
+  assert.deepEqual(events.at(-1), { status: "disabled" });
+  const final = checks;
+  await advance(10000);
+  assert.equal(checks, final);
+});
+
+test("a failed disabled push retries before sleeping without a timer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const registry = new SessionRegistry();
+  registry.register("live", { providerId, nativeSessionId: "n", cwd: "/", appDataDir: "/dir" });
+  const events: SwarmWatchEvent[] = [];
+  const controller = new AbortController();
+  const context = fakeContext(async () => ({ provider: providerId, runtimeInfo: { sessionId: "live" } }), events, controller.signal);
+  let enabled = true, attempts = 0, wake!: () => void;
+  const handler = createSwarmWatchHandler({
+    registry, isEnabled: () => enabled, pollIntervalMs: 10, readState: async () => snapshot,
+    onEnabledChange: listener => { wake = listener; return () => {}; },
+  });
+  const running = handler({ agentId: "a" }, { ...context, push: async event => {
+    if (event.status === "disabled" && ++attempts === 1) throw new Error("temporary failure");
+    events.push(event);
+  } });
+  t.after(async () => { controller.abort(); await running; });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  assert.equal(events.at(-1)?.status, "active");
+  enabled = false;
+  wake();
+  await flush();
+  assert.equal(attempts, 1);
+  assert.equal(events.at(-1)?.status, "active");
+  const count = timers.mock.callCount();
+  t.mock.timers.tick(10);
+  await flush();
+  assert.equal(attempts, 2);
+  assert.deepEqual(events.map(event => event.status), ["active", "disabled"]);
+  t.mock.timers.tick(10000);
+  await flush();
+  assert.equal(timers.mock.callCount(), count);
+  assert.equal(attempts, 2);
+});
+
+test("without a settings listener disabled polling backs off to the configured limit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const controller = new AbortController();
+  const events: SwarmWatchEvent[] = [];
+  const handler = createSwarmWatchHandler({
+    registry: new SessionRegistry(), isEnabled: () => false, pollIntervalMs: 10, idlePollMaxMs: 25,
+  });
+  const running = handler({ agentId: "a" }, fakeContext(async () => null, events, controller.signal));
+  for (const ms of [0, 10, 20, 25]) {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  controller.abort();
+  await running;
+  assert.deepEqual(timers.mock.calls.map(call => call.arguments[1]), [10, 20, 25, 25]);
+  assert.deepEqual(events, [{ status: "disabled" }]);
+});
+
 for (const stage of ["refresh", "readState"]) {
   test(`switching off during ${stage} publishes disabled without further activity`, async () => {
     const registry = new SessionRegistry();

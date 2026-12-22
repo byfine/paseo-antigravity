@@ -15,6 +15,27 @@ const tool = (w: Watch, id: string, status: string, extra = {}) =>
 const text = (w: Watch, value = "text") =>
   update(w, {sessionUpdate:"agent_message_chunk",content:{type:"text",text:value}});
 
+test("turn end releases message owners but old text and thought IDs stay retired", () => {
+  const w = new Watch();
+  prompt(w);
+  const send = (messageId: string) => {
+    for (const sessionUpdate of ["agent_message_chunk", "agent_thought_chunk"])
+      update(w, {sessionUpdate, messageId, content:{type:"text", text:"value"}});
+  };
+  send("old");
+  const messages = w["sessions"].get("s")!.messages;
+  assert.deepEqual([...messages.values()], [w.turn, w.turn]);
+  w.endTurn("turn:1");
+  assert.deepEqual([...messages.values()], ["retired", "retired"]);
+  prompt(w, 2);
+  send("old");
+  assert.deepEqual(w.turnProgress("turn:2"), { resumed: false, progress: false });
+  send("new");
+  assert.deepEqual(w.turnProgress("turn:2"), { resumed: true, progress: true });
+  prompt(w, 3);
+  assert.deepEqual([...messages.values()], Array(4).fill("retired"));
+});
+
 test("ordered live text, parallel terminals, failures and retired echoes", () => {
   const w = new Watch();
   prompt(w);

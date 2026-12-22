@@ -84,12 +84,31 @@ test("native lazy + proxy unwraps to exactly the forwarded tool, input, and down
   assert.deepEqual(source, before);
 });
 
+for (const status of ["completed", "failed", "cancelled"]) {
+  test(`wrapped ${status} maps from live or replay input, then releases it`, () => {
+    for (const normalize of [coerce, undefined]) {
+      const calls = new MetaToolCalls();
+      const map = (call: object, approval = false) => body(calls.map(frame(call, approval), () => true, normalize));
+      const first = map(wire(target)).update!;
+      assert.deepEqual(map({ status }, true).toolCall!.rawInput, first.rawInput);
+      const last = map({ status, args: {} }).update!;
+      assert.deepEqual(last.rawInput, first.rawInput);
+      assert.deepEqual(last.args, first.rawInput);
+      assert.equal(calls["active"].size, 0);
+      assert.equal("input" in [...calls["retired"].values()][0], false);
+      const late = map({ title: "Run tool_call" }).update!;
+      assert.equal(late.title, "Run kill_agent");
+      assert.equal(late.rawInput, undefined);
+    }
+  });
+}
+
 test("sparse updates and approvals remember wrapper shape and input only within that session/call", () => {
-  const calls = new MetaToolCalls();
-  calls.map(frame(wire(target)), () => true);
   for (const sparse of [{ status: "completed" }, { name: "call_mcp_tool", rawOutput: "ok" },
     { ...wire(target), name: undefined }]) {
     for (const permission of [false, true]) {
+      const calls = new MetaToolCalls();
+      calls.map(frame(wire(target)), () => true);
       const mapped = body(calls.map(frame(sparse, permission), () => true));
       const call = mapped.toolCall ?? mapped.update!;
       assert.equal(call.name, "call_mcp_tool");
@@ -97,6 +116,8 @@ test("sparse updates and approvals remember wrapper shape and input only within 
       assert.deepEqual(call.rawInput.Arguments, { agentId: "a" });
     }
   }
+  const calls = new MetaToolCalls();
+  calls.map(frame(wire(target)), () => true);
   for (const source of [frame({}, false, "other"), frame({}, false, "s", "other")])
     assert.equal(calls.map(source, () => true), source);
   calls.clear();
