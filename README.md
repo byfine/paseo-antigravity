@@ -259,7 +259,7 @@ git diff --check
 
 `pnpm check` runs `pnpm typecheck`, `pnpm test:coverage` (baseline SDK `0.17.3`) and `pnpm test:coverage:current` (pinned SDK `0.22.0`). For faster iteration, run `pnpm test`, `pnpm test:questions` or `pnpm test:current` without coverage. These suites use a local mock ACP CLI, not a live account or model.
 
-Both coverage runs use `--enable-source-maps` and cover all production sources: both entry points and the TypeScript files under `client/`, `server/` and `shared/`. Node enforces overall minimums of 95% lines, 90% branches and 92% functions. Each file must appear exactly once and reach 80% line coverage, except `server/windows-job.ts` on non-Windows hosts (70%).
+Both coverage runs cover all production sources: both entry points and the TypeScript files under `client/`, `server/` and `shared/`. Node enforces overall minimums of 95% lines, 90% branches and 92% functions. Each file must appear exactly once and reach 80% line coverage, except `server/windows-job.ts` on non-Windows hosts (70%).
 
 `pnpm check:release` checks release metadata, SDK pins, the first release heading in `VALIDATION.md` and required files. Use `pnpm check:release --tag vX.Y.Z` to also compare a proposed tag with the package version. The check is read-only and does not create a tag.
 

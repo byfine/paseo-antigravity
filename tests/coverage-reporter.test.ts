@@ -69,9 +69,15 @@ test("Node's reporter hook fails a passing suite solely for an under-covered sou
   writeFileSync(join(cwd, "package.json"), '{"type":"module"}');
   writeFileSync(join(cwd, "index.client.tsx"), "export const client = true;\n");
   writeFileSync(join(cwd, "index.server.ts"), `export function add(x: number) {
-    const a = x + 1;
-    const b = a + 1;
-    return b + 1;
+    let total = x;
+    total += 1;
+    total += 1;
+    total += 1;
+    if (total > 0) {
+      total += 1;
+      total += 1;
+    }
+    return total;
   }
 `);
   writeFileSync(join(cwd, "fixture.test.mjs"), `
@@ -81,7 +87,7 @@ test("Node's reporter hook fails a passing suite solely for an under-covered sou
     import { add } from "./index.server.ts";
     test("fixture passes", () => {
       assert.equal(client, true);
-      if (process.env.CALL_ADD) assert.equal(add(1), 4);
+      if (process.env.CALL_ADD) assert.equal(add(1), 6);
     });
   `);
 
@@ -91,7 +97,7 @@ test("Node's reporter hook fails a passing suite solely for an under-covered sou
   delete env.NODE_V8_COVERAGE;
   for (const call of [true, false]) {
     const child = spawnSync(process.execPath, [
-      "--enable-source-maps", "--import", import.meta.resolve("tsx"), "--test", "--experimental-test-coverage",
+      "--import", import.meta.resolve("tsx"), "--test", "--experimental-test-coverage",
       `--test-reporter=${reporter}`, "--test-coverage-include=index.*", "fixture.test.mjs",
     ], { cwd, env: { ...env, CALL_ADD: call ? "1" : "" }, encoding: "utf8", timeout: 30_000 });
     assert.ifError(child.error);
