@@ -973,12 +973,14 @@ test("swarm workers discover from members.json + plan.json, transition working -
 
 test("swarm worker initial waiting state, disabled-at-open lazy baseline, error/cancel/turn-end handling, and replay", async (t) => {
   const ws = await makeWorkspace("swarm-extra");
-  await writeSwarmJson(swarmFile(ws.appDataDir, "coord-2", "members.json"), {
-    members: {
-      waiter: { conversation_id: "w-wait", phase: "waiting", killed: false },
-      stopper: { conversation_id: "w-stop", phase: "stopped", killed: false },
-    },
-  });
+  const setWaiterPhase = (phase: "waiting" | "working") =>
+    writeSwarmJson(swarmFile(ws.appDataDir, "coord-2", "members.json"), {
+      members: {
+        waiter: { conversation_id: "w-wait", phase, killed: false },
+        stopper: { conversation_id: "w-stop", phase: "stopped", killed: false },
+      },
+    });
+  await setWaiterPhase("waiting");
   await writeJsonl(transcriptFile(ws.appDataDir, "w-wait"), [
     { step_index: 1, type: "ERROR_MESSAGE", error: "transient error" },
     { step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [{ name: "define_subagent", args: { Name: '"A"', SystemPrompt: '"HIDDEN"' } }] },
@@ -1017,18 +1019,23 @@ test("swarm worker initial waiting state, disabled-at-open lazy baseline, error/
   );
   assert.equal(events.some((e) => e.type === "timeline.item" && e.sessionId === "w-wait"), false);
 
-  // Worker becomes working, emits an error, a running tool call, then observer closes cleanly canceling pending call.
-  await writeSwarmJson(swarmFile(ws.appDataDir, "coord-2", "members.json"), {
-    members: {
-      waiter: { conversation_id: "w-wait", phase: "working", killed: false },
-      stopper: { conversation_id: "w-stop", phase: "stopped", killed: false },
-    },
-  });
+  // Initial idle emits only completed. Exercise one full working turn so a
+  // stale started event cannot satisfy the wait for the next turn.
+  const waiterTurns = (state: "started" | "completed") =>
+    events.filter(e => e.type === "session.turn" && e.sessionId === "w-wait" && e.state === state).length;
+  await setWaiterPhase("working");
+  await waitFor(() => waiterTurns("started") === 1);
+  await setWaiterPhase("waiting");
+  await waitFor(() => waiterTurns("completed") === 2);
+
+  // Membership and transcript updates can arrive in different polls.
+  await setWaiterPhase("working");
   await appendJsonl(transcriptFile(ws.appDataDir, "w-wait"), [
     { step_index: 4, type: "ERROR_MESSAGE", error: "live error" },
     { step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 1"' } }] },
   ]);
   await waitFor(() =>
+    waiterTurns("started") >= 2 &&
     events.some(
       (e) =>
         e.type === "timeline.item" &&
