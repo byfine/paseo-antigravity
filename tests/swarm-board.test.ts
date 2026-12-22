@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -414,7 +414,10 @@ for (const stage of ["refresh", "read"]) {
     const blocked = new Promise<void>(resolve => { release = resolve; });
     let waiting = false;
     let oldSignal: AbortSignal | undefined;
-    let freshCache: unknown;
+    const child = { path: "/child", size: 1, mtimeMs: 1, ctimeMs: 1, ino: 1, settled: false };
+    let committed: SwarmStateCache["children"];
+    const newCacheKeys: string[][] = [];
+    let lateWrite = false;
     let refreshes = 0;
     const ids: string[] = [];
     const handler = createSwarmWatchHandler({
@@ -425,14 +428,21 @@ for (const stage of ["refresh", "read"]) {
         if (id === "old") {
           oldSignal = options!.signal;
           if (ids.length === 1) {
-            Object.assign(options!.cache!, { old: true });
+            committed = new Map([["old", child]]);
+            options!.cache!.children = committed;
             return snapshot;
           }
           waiting = true;
           await blocked;
+          // A stale reader ignores abort and mutates its staged Map in place.
+          options!.cache!.children!.clear();
+          options!.cache!.children!.set("stale", child);
+          lateWrite = true;
           return { ...snapshot, title: "STALE" };
         }
-        freshCache ??= options!.cache;
+        const cache = options!.cache!;
+        newCacheKeys.push([...(cache.children?.keys() ?? [])]);
+        cache.children ??= new Map([["new", child]]);
         return snapshot;
       },
     });
@@ -456,11 +466,17 @@ for (const stage of ["refresh", "read"]) {
     // No need to wait for an uncooperative reader/host to finish first.
     await waitFor(() => ids.includes("new"));
     release();
-    await sleep(30);
+    if (stage === "read") {
+      await waitFor(() => lateWrite);
+      assert.deepEqual([...committed!.keys()], ["old"]);
+    }
+    const readsBefore = newCacheKeys.length;
+    await waitFor(() => newCacheKeys.length > readsBefore);
     controller.abort();
     await running;
     assert.equal(unsubscribed, true);
-    assert.deepEqual(freshCache, {});
+    assert.deepEqual(newCacheKeys[0], []);
+    assert.deepEqual(newCacheKeys.at(-1), ["new"]);
     if (stage === "refresh") assert.ok(!ids.includes("old"));
     assert.deepEqual(events, Array(stage === "read" ? 2 : 1).fill({ status: "active", snapshot }));
   });
@@ -1173,8 +1189,51 @@ test("createSwarmWatchHandler refreshes target periodically, survives transient 
   }
 });
 
+function invocationLog(id: string) {
+  return [
+    JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: {} }] }),
+    JSON.stringify({ type: "GENERIC", content: `Created the following subagent:\n${JSON.stringify({ conversationId: id })}` }),
+  ].join("\n") + "\n";
+}
+
+test("same-size transcript replacement with restored mtime invalidates the cached scan", async () => {
+  const file = transcriptPath(TMP_ROOT, "replaced");
+  const options = { cache: {}, strict: true };
+  const read = () => readSwarmBoardState(TMP_ROOT, "replaced", options);
+  const fixed = new Date("2026-01-01T00:00:00Z");
+  await writeFileEnsured(file, invocationLog("old"));
+  await utimes(file, fixed, fixed);
+  const before = await stat(file);
+  assert.equal((await read())?.subagents[0]?.conversationId, "old");
+
+  await writeFile(file + ".next", invocationLog("new"));
+  await utimes(file + ".next", fixed, fixed);
+  await rename(file + ".next", file);
+  const after = await stat(file);
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeMs, before.mtimeMs);
+  assert.ok(after.ino !== before.ino || after.ctimeMs !== before.ctimeMs);
+  assert.equal((await read())?.subagents[0]?.conversationId, "new");
+});
+
+test("a cached transcript still rejects a symlink to the original file", {
+  skip: process.platform === "win32" && "symlink privilege required",
+}, async () => {
+  const file = transcriptPath(TMP_ROOT, "linked");
+  await writeFileEnsured(file, invocationLog("sub"));
+  const cache: SwarmStateCache = {};
+  const read = () => readSwarmBoardState(TMP_ROOT, "linked", { cache, strict: true });
+  assert.equal((await read())?.subagents[0]?.conversationId, "sub");
+  const cached = cache.transcript;
+  assert.ok(cached);
+  await read();
+  assert.equal(cache.transcript, cached);
+  await rename(file, file + ".original");
+  await symlink(file + ".original", file);
+  await assert.rejects(read(), /Invalid activity file/);
+});
+
 test("readSwarmBoardState caches root and child transcripts per subscription without mutating cached entries", async () => {
-  const { utimes } = await import("node:fs/promises");
   const appDataDir = path.join(TMP_ROOT, "transcript-cache-app");
   const sessionId = "tx-cache";
   const oldDate = new Date(Date.now() - 2500);
@@ -1227,11 +1286,14 @@ test("readSwarmBoardState caches root and child transcripts per subscription wit
   assert.equal(cache.children?.get("tx-sub")?.settled, true);
 
   // Repeated read hits both root and child transcript caches cleanly.
+  const cachedTranscriptRef = cache.transcript;
+  const cachedChild = cache.children?.get("tx-sub");
   const second = await readSwarmBoardState(appDataDir, sessionId, { cache });
   assert.deepEqual(second, first);
+  assert.equal(cache.transcript, cachedTranscriptRef);
+  assert.equal(cache.children?.get("tx-sub"), cachedChild);
 
   // Adding tx-sub to members.json excludes it without modifying cached root transcript.
-  const cachedTranscriptRef = cache.transcript;
   await writeFileEnsured(
     membersFile,
     JSON.stringify({
@@ -1246,6 +1308,12 @@ test("readSwarmBoardState caches root and child transcripts per subscription wit
   assert.ok(excluded);
   assert.deepEqual(excluded.subagents, []);
   assert.equal(cache.transcript, cachedTranscriptRef);
+
+  await writeFile(membersFile, JSON.stringify({ title: "Tx Cache Swarm", members: {} }));
+  const restored = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.deepEqual(restored?.subagents, first.subagents);
+  assert.equal(cache.transcript, cachedTranscriptRef);
+  assert.equal(cache.children?.get("tx-sub"), cachedChild);
 
   // Deleting root transcript clears both transcript and child caches cleanly.
   await rm(rootTranscript, { force: true });
