@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createTransport } from "../server/transport.ts";
-import { compileHelper, prepareWindowsHelper, WindowsHelperError } from "../server/windows-job.ts";
+import { compileHelper, prepareWindowsHelper, quoteWindowsArg, WindowsHelperError } from "../server/windows-job.ts";
 
 const win = process.platform !== "win32" ? { skip: "Windows only" } : {};
 const alive = (pid: number) => {
@@ -32,6 +32,17 @@ const tempDir = (t: test.TestContext) => {
   return dir;
 };
 const errno = (code: string) => Object.assign(new Error(code), { code });
+
+test("Windows command line preserves empty arguments, whitespace, quotes and backslash runs", () => {
+  assert.equal(quoteWindowsArg(""), '""');
+  assert.equal(quoteWindowsArg("plain\\path\\"), "plain\\path\\");
+  assert.equal(quoteWindowsArg("a b"), '"a b"');
+  assert.equal(quoteWindowsArg("a\tb"), '"a\tb"');
+  assert.equal(quoteWindowsArg('say "hi"'), String.raw`"say \"hi\""`);
+  assert.equal(quoteWindowsArg("C:\\Program Files\\"), String.raw`"C:\Program Files\\"`);
+  // Two backslashes before a literal quote become five; an internal run stays untouched.
+  assert.equal(quoteWindowsArg(String.raw`a\\b\\"c`), String.raw`"a\\b\\\\\"c"`);
+});
 
 // --- helper preparation (portable: compile is stubbed unless noted) ---
 

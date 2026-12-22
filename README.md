@@ -247,26 +247,21 @@ Costs and limits:
 
 ## Development
 
-```bash
-pnpm install
-pnpm typecheck
-pnpm test
-```
-
-The baseline suite uses SDK `0.17.3`. Run the separate question-card suite against pinned SDK `0.22.0` with a local mock ACP CLI (no account or model calls):
+Use Node.js 24 and the pnpm version pinned in `package.json`. Install both SDK trees, then run the offline checks:
 
 ```bash
+pnpm install --frozen-lockfile
 pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts
-pnpm test:questions
-pnpm test:current
+pnpm check
+pnpm check:release
+git diff --check
 ```
 
-To run either suite with Node's built-in coverage thresholds (`95%` lines, `90%` branches, `92%` functions across `server/**/*.ts`, `shared/**/*.ts`, and `client/messages.ts`):
+`pnpm check` runs `pnpm typecheck`, `pnpm test:coverage` (baseline SDK `0.17.3`) and `pnpm test:coverage:current` (pinned SDK `0.22.0`). For faster iteration, run `pnpm test`, `pnpm test:questions` or `pnpm test:current` without coverage. These suites use a local mock ACP CLI, not a live account or model.
 
-```bash
-pnpm test:coverage
-pnpm test:coverage:current
-```
+Both coverage runs use `--enable-source-maps` and cover all production sources: both entry points and the TypeScript files under `client/`, `server/` and `shared/`. Node enforces overall minimums of 95% lines, 90% branches and 92% functions. Each file must appear exactly once and reach 80% line coverage, except `server/windows-job.ts` on non-Windows hosts (70%).
+
+`pnpm check:release` checks release metadata, SDK pins, the first release heading in `VALIDATION.md` and required files. Use `pnpm check:release --tag vX.Y.Z` to also compare a proposed tag with the package version. The check is read-only and does not create a tag.
 
 The isolated dependency tree avoids incompatible SDK peer versions. Its test-only module hook injects the newer public SDK into the actual plugin provider, as the host does; baseline dependencies are unchanged. `test:questions` runs question-card and Stop pressure scenarios; `test:current` runs the full regression suite plus question integrations against `0.22.0`. Newer SDKs strip unknown input fields, so the pressure suite uses a genuinely invalid known field there while retaining the baseline's rejection/rollback case. See `VALIDATION.md` for results and the Stop delivery fix found during review.
 
@@ -288,4 +283,4 @@ pnpm test:live:mcp-proxy --confirm-live [--mode full-access|auto] [--only off|on
 
 ## License
 
-Portions derived from Paseo's ACP provider patterns remain under the Apache License 2.0 (see [LICENSE-Paseo](./LICENSE-Paseo)).
+This repository is licensed under the [Apache License 2.0](./LICENSE). Portions derived from Paseo's ACP provider patterns retain their upstream Apache-2.0 attribution in [LICENSE-Paseo](./LICENSE-Paseo).
