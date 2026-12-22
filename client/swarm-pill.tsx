@@ -138,12 +138,17 @@ interface SwarmActivitySummary {
 
 const { ScrollView } = PluginUi;
 
+function isCoordinator(member: SwarmMember): boolean {
+  return member.role?.trim().toLowerCase() === "coordinator" ||
+    member.name.trim().toLowerCase() === "coordinator";
+}
+
 function summarizeSwarmActivity(event?: SwarmWatchEvent | null): SwarmActivitySummary | null {
   if (!event || event.status !== "active") return null;
   const { snapshot } = event;
   const liveMembers = snapshot.members.filter((m) => !isKilledMember(m));
   const workingMembers = liveMembers.filter((m) => m.phase === "working").length;
-  const liveWorkers = liveMembers.filter((m) => m.role !== "coordinator");
+  const liveWorkers = liveMembers.filter((m) => !isCoordinator(m));
   const hasActiveSwarm = liveWorkers.length > 0 || workingMembers > 0;
   const activeSubagents = snapshot.subagents.filter((s) => s.status !== "closed").length;
   const runningSubagents = snapshot.subagents.filter((s) => s.status === "running").length;
@@ -238,7 +243,8 @@ function SwarmPillPopoverContent({
                   <>
                     <Text
                       accessibilityLanguage={locale}
-                      style={{ color: theme.colors.foreground, fontSize: 12 }}
+                      numberOfLines={1}
+                      style={{ flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 12 }}
                     >
                       {member.name}
                     </Text>
@@ -305,7 +311,8 @@ function SwarmPillPopoverContent({
                   <>
                     <Text
                       accessibilityLanguage={locale}
-                      style={{ color: theme.colors.foreground, fontSize: 12 }}
+                      numberOfLines={1}
+                      style={{ flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 12 }}
                     >
                       {sub.role || sub.typeName || sub.conversationId}
                     </Text>

@@ -1351,6 +1351,8 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   assert.equal(scrollViews.length, 1);
   const insideScrollPressables = findAll(scrollViews[0]!.children, (n) => n.type === "Pressable");
   assert.ok(insideScrollPressables.length >= 2);
+  const memberName = findAll(insideScrollPressables[0]!.children, n => n.type === "Text")[0]!;
+  assert.partialDeepStrictEqual(memberName.props, { numberOfLines: 1, style: { flex: 1, minWidth: 0 } });
   // Clicking a member row or board post card inside ScrollView opens the board.
   (insideScrollPressables[0]!.props.onPress as () => void)();
   (insideScrollPressables.at(-1)!.props.onPress as () => void)();
@@ -1365,29 +1367,27 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   assert.equal(opened, 3);
 
   // Coordinator-only idle swarm hides stale pill; coordinator working stays visible.
-  assert.equal(
-    createRenderer().render(
+  for (const coordinator of [
+    { name: "coordinator" },
+    { name: " Coordinator " },
+    { name: "leader", role: " Coordinator " },
+  ]) {
+    const members = [
+      { ...coordinator, conversationId: "c0", phase: "waiting", killed: false },
+      { name: "w1", conversationId: "c1", role: "author", phase: "killed", killed: true },
+    ];
+    const tree = createRenderer().render(
       React.createElement(SwarmPillView, {
         theme: surfaceProps.theme,
         layout: surfaceProps.layout,
         event: {
           status: "active",
-          snapshot: {
-            members: [
-              { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
-              { name: "w1", conversationId: "c1", role: "author", phase: "killed", killed: true },
-            ],
-            board: [],
-            totalBoardCount: 0,
-            boardTruncated: false,
-            subagents: [],
-            updatedAt: "2026-12-21T03:00:00Z",
-          },
+          snapshot: { ...activeEvent.snapshot, members, subagents: [] },
         },
       }),
-    ).length,
-    0,
-  );
+    );
+    assert.equal(tree.length, 0);
+  }
   const coordWorkingTree = createRenderer().render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
@@ -1464,6 +1464,8 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   const subRow = findAll(subOnlyTree, (n) => n.type === "Pressable").find((n) =>
     textContent(n.children).includes("Scout"),
   )!;
+  const subName = findAll(subRow.children, n => n.type === "Text")[0]!;
+  assert.partialDeepStrictEqual(subName.props, { numberOfLines: 1, style: { flex: 1, minWidth: 0 } });
   (subRow.props.onPress as () => void)();
   assert.equal(subFallbackOpened, 1);
 });
