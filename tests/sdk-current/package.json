@@ -1,6 +1,7 @@
 {
   "name": "antigravity-question-sdk-tests",
   "private": true,
+  "packageManager": "pnpm@10.33.2",
   "type": "module",
   "devDependencies": {
     "@getpaseo/plugin": "0.22.0",

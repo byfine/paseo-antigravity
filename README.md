@@ -288,4 +288,4 @@ pnpm test:live:mcp-proxy --confirm-live [--mode full-access|auto] [--only off|on
 
 ## License
 
-Portions derived from Paseo's ACP provider patterns remain under the Apache License 2.0 (see [LICENSE-Paseo](./LICENSE-Paseo)).
+This repository is licensed under the [Apache License 2.0](./LICENSE). Portions derived from Paseo's ACP provider patterns retain their upstream Apache-2.0 attribution in [LICENSE-Paseo](./LICENSE-Paseo).
