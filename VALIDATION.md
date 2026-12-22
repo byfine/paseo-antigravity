@@ -1,5 +1,17 @@
 # Better Paseo Antigravity validation
 
+## 0.15.1 release: chat-history slash neutralization and local-activity hardening (#27, #28)
+
+- Pure ACP transport sanitization (`server/prompt-sanitize.ts`, `server/transport.ts`): tracks advertised commands from inbound `available_commands_update` frames per native session (plus built-in fallback commands) and replaces standalone known slash commands inside `<chat-history-summary>...</chat-history-summary>` blocks with fullwidth solidus (`／`) on both normal `session/prompt` and wire `steerPrompt`, without reading local session files or adding settings/UI. Leaves text outside the block, URLs (including Unicode domains, IPv6, and query parameters), multi-segment POSIX/Unicode paths, Unicode filename extensions, non-text blocks, and malformed block entries untouched.
+- Local-activity follow-ups (`server/provider.ts`, `server/swarm-state.ts`, `server/swarm-subscription.ts`, `client/swarm-pill.tsx`): defers initial `observer.onReady()` briefly past `session.ready` (500ms default, flushed immediately on the first `session.prompt` and canceled on `session.closed`/connection close), clears `linkedCalls` and unemitted `buffered` child events on `local-activity` disable so rapid `off -> on -> off` / `on -> off -> on` toggles within the delay window never leak stale descriptors, extends per-subscription `SwarmStateCache` (with `{ path, size, mtimeMs, ctimeMs, ino }` stamps and `children` Map staging clones) to root and child transcript scans while keeping `openActivityFile` symlink/boundary checks on every poll, and updates the Swarm composer popover with a `ScrollView` body, pinned footer button, clickable rows/cards, case-insensitive `role`/`name` coordinator detection, and truncated long labels.
+- Cross-platform test stability: unified single-hook async `t.after` cleanup in `tests/prompt-sanitize.test.ts` and `tests/provider-subsession-integration.test.ts` (avoiding FIFO `EPERM` leaks on Windows), synchronized `tests/subagents-swarm.test.ts` against the active worker turn before `onClose()`, and added cache identity/symlink/isolation and combined readiness+sanitize regressions.
+- Automated checks passed on macOS, Ubuntu and Windows GitHub Actions (Node 24, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `git diff --check`; CI runs `51026750861` and `51026750890`). macOS local runs skipped 10 Windows-only tests. These are not live-account or interactive desktop/mobile UI validation.
+
+| SDK | Passed | Failed | Lines | Branches | Functions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.17.3 | 1059 | 0 | 98.92% | 94.08% | 96.16% |
+| 0.22.0 | 1101 | 0 | 99.00% | 94.18% | 96.40% |
+
 ## 0.15.0 release: native wire steer, opt-in local subsessions and Swarm Board (#23, #24, #25, #26)
 
 - Both SDK suites (`0.17.3` and `0.22.0`) use mock ACP processes and temporary local files. The wire-steer tests cover negotiated capabilities, single-prompt ownership, ordered handoff, timeouts, Stop, SDK fallback and bounded tracking of unanswered steer RPCs after abnormal predecessor termination. Only live `swarm(action:add)` and `swarm_wait` establish board-related background guards. Parent and child cards, sparse updates and native board approval inputs redact board content independently of monitoring.
