@@ -180,8 +180,17 @@ for (const mode of ["source", "runtime"] as const) {
   });
 }
 
-test("both TypeScript projects explicitly exclude DOM libraries", () => {
-  for (const name of ["tsconfig.json", "tsconfig.client.json"]) {
+test("client and server entry points resolve from the same injected SDK", () => {
+  const sdk = new URL("./", import.meta.resolve("@getpaseo/plugin"));
+  for (const suffix of ["client", "client/ui", "server", "server/acp", "server/provider", "server/usage"]) {
+    assert.ok(import.meta.resolve(`@getpaseo/plugin/${suffix}`).startsWith(sdk.href), suffix);
+  }
+});
+
+test("server and client explicitly exclude DOM libraries on both SDKs", () => {
+  for (const name of [
+    "tsconfig.json", "tsconfig.client.json", "tsconfig.sdk-current.json", "tsconfig.client.sdk-current.json",
+  ]) {
     const config = ts.readConfigFile(join(root, name), ts.sys.readFile);
     assert.ifError(config.error);
     const { options, errors } = ts.parseJsonConfigFileContent(config.config, ts.sys, root);

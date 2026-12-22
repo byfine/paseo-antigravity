@@ -93,7 +93,7 @@ test("sanitizeChatHistoryText neutralizes known slash commands only inside chat-
     "<chat-history-summary>",
     "Source agent: 比如说 /swarm /teamwork 工作的时候",
     "Also quoted `/grill-me`, (/TEAMWORK), Read /teamwork.",
-    "Source directory: /home/xxnuo/projects/getpaseo/paseo/teamwork",
+    "Source directory: /home/user/projects/paseo/teamwork",
     "Board file: /swarm/board.jsonl",
     "Doc path: /plan.md",
     "URL: https://example.com/teamwork",
@@ -110,7 +110,7 @@ test("sanitizeChatHistoryText neutralizes known slash commands only inside chat-
   assert.ok(historyPart.includes(`\`${FULLWIDTH_SLASH}grill-me\``));
   assert.ok(historyPart.includes(`(${FULLWIDTH_SLASH}TEAMWORK)`));
   assert.ok(historyPart.includes(`Read ${FULLWIDTH_SLASH}teamwork.`));
-  assert.ok(historyPart.includes("/home/xxnuo/projects/getpaseo/paseo/teamwork"));
+  assert.ok(historyPart.includes("/home/user/projects/paseo/teamwork"));
   assert.ok(historyPart.includes("/swarm/board.jsonl"));
   assert.ok(historyPart.includes("/plan.md"));
   assert.ok(historyPart.includes("https://example.com/teamwork"));

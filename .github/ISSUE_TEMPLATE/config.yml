@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Plugin setup and troubleshooting
+    url: https://github.com/robbin/paseo-antigravity#readme
+    about: Check CLI requirements, settings, known limitations and recovery guidance.
+  - name: Paseo upstream issues
+    url: https://github.com/getpaseo/paseo/issues
+    about: Report Paseo app or daemon problems that also occur without this plugin.
