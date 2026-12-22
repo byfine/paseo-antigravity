@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-22
+
 ### Added
 
 - Type-check both the client and server against Paseo SDKs `0.17.3` and `0.22.0`. Include all client TypeScript files in coverage.
@@ -7,17 +9,19 @@
 
 ### Changed
 
-- Release completed tool inputs and old turn references sooner. Idle local activity monitoring backs off to three seconds, and a disabled board waits for settings notifications when available.
+- Release completed tool inputs and old turn references sooner while keeping pending approvals protected from retired-entry FIFO eviction. Idle local activity monitoring backs off to three seconds, and a disabled board waits for settings notifications once the disabled event is delivered.
 
 ### Fixed
 
-- Recognize official Windows `agy.exe` launches for catalog sharing and use `USERPROFILE` for quota identity when other home settings are empty.
+- Recognize official Windows `agy.exe` launches for catalog sharing with case-insensitive path environment matching and fully qualified Windows path validation, and use `USERPROFILE` for quota identity when other home settings are empty.
 - Recover abandoned helper locks and allow system directory aliases without following links inside the plugin cache.
+- Retry failed `disabled` Swarm Board notifications before sleeping without a timer.
 - Avoid splitting emoji when shortening Swarm Board prompts.
+- Document all four plugin settings documents (including `local-activity`) across `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, and `README.md`.
 
 ### Security
 
-- Verify the Windows helper and its SHA-256 sidecar before reuse. Reject ambiguous batch arguments.
+- Verify the Windows helper and its SHA-256 sidecar before reuse. Reject ambiguous batch arguments containing `\"`.
 - Update `i18next` in the isolated SDK test tree to `27.2.16` (Dependabot #1).
 
 ## [0.16.0] - 2026-12-22
