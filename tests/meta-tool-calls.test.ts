@@ -61,6 +61,30 @@ for (const meta of [false, true])
     assert.equal(calls.map(other, () => true, coerce), other);
   });
 
+test("call identity cache evicts the oldest of 4097 calls, not a newer sparse approval", () => {
+  const calls = new MetaToolCalls();
+  const map = (f: AcpStreamMessage) => calls.map(f, () => true, coerce);
+  for (let i = 0; i <= 4096; i++) map(update({ ...wire("kill_agent"), toolCallId: String(i) }));
+  assert.equal(calls["calls"].size, 4096);
+  assert.equal(body(map(update({ toolCallId: "0" }))).name, undefined);
+  for (const toolCallId of ["1", "4096"]) {
+    const approval = map(permission({ toolCallId }, [{ kind: "allow_always" }]));
+    assert.equal(body(approval, "toolCall").name, "mcp_paseo_kill_agent");
+    assert.deepEqual(body(approval, "toolCall").rawInput, { agentId: "a" });
+    assert.deepEqual((approval as any).params.options, []);
+  }
+});
+
+test("full terminal tool_call keeps normalized arguments on the frame only", () => {
+  const calls = new MetaToolCalls();
+  const map = (f: AcpStreamMessage) => calls.map(f, () => true, coerce);
+  const done = body(map(update({ ...wire("kill_agent"), status: "completed" })));
+  assert.deepEqual(done.rawInput, { agentId: "a" });
+  const late = body(map(update({ sessionUpdate: "tool_call_update" })));
+  assert.equal(late.name, done.name);
+  assert.equal(late.rawInput, undefined);
+});
+
 test("unchanged, ambiguous and non-Paseo legacy calls stay identical", () => {
   const calls = new MetaToolCalls(["paseo", "paseo_create"]);
   const ambiguous = update({ name: "mcp_paseo_create_agent", rawInput: { settings: "{}" } });

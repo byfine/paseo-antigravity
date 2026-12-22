@@ -2,6 +2,7 @@ import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { McpProxy } from "./mcp-proxy";
 import { parseCall, TOOL_CALL, TOOL_SEARCH } from "./mcp-tools";
 
+const MAX_REMEMBERED_CALLS = 4_096;
 const WIRE_PREFIX = "mcp_paseo_";
 const META_CALL = WIRE_PREFIX + TOOL_CALL;
 const WRAPPER = "call_mcp_tool";
@@ -46,6 +47,13 @@ export class MetaToolCalls {
     // Never reuse a normalized live input in replay, or vice versa.
     const key = JSON.stringify([params.sessionId, call.toolCallId, !!coerce]);
     const previous = this.calls.get(key);
+    const terminal = !permission &&
+      (call.status === "completed" || call.status === "failed" || call.status === "cancelled");
+    // This frame can still restore from previous; later sparse rows only need identity.
+    if (terminal && previous?.input) {
+      const { wireName, tool, target } = previous;
+      this.calls.set(key, { wireName, tool, target });
+    }
     const wireName = call.name === undefined ? previous?.wireName : call.name;
     const input = record(call.rawInput);
     const wrapped = wireName === WRAPPER;
@@ -71,9 +79,6 @@ export class MetaToolCalls {
           const args = coerce ? coerce(parsed.name, parsed.arguments).arguments : parsed.arguments;
           saved.input = wrapped ? { ServerName: "paseo", ToolName: parsed.name, Arguments: args } : args;
         }
-        // Remember even a malformed meta-call so sparse approvals cannot regain
-        // lasting grants. Legacy history only needs the target for sparse rows.
-        this.calls.set(key, wrapped || coerce ? saved : { wireName, tool, target: saved.target });
       } else {
         // E.g. mcp_paseo_create_agent could also be paseo_create's `agent`.
         if (!wrapped && this.servers.some(server => server !== "paseo" && wireName.startsWith(`mcp_${server}_`)))
@@ -83,8 +88,11 @@ export class MetaToolCalls {
         const result = coerce(tool, args);
         if (!result.changed) return frame;
         saved.input = wrapped ? { ...input, Arguments: result.arguments } : result.arguments;
-        this.calls.set(key, saved);
       }
+      // Even a malformed meta-call must keep sparse approvals from regaining
+      // lasting grants. Legacy history and terminal rows only need the target.
+      this.calls.set(key, terminal || (!wrapped && !coerce) ? { wireName, tool, target: saved.target } : saved);
+      if (this.calls.size > MAX_REMEMBERED_CALLS) this.calls.delete(this.calls.keys().next().value!);
     }
 
     const next: Args = { ...call };

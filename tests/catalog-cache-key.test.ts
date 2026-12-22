@@ -149,6 +149,18 @@ test("opaque identity contains no raw credentials, paths, variable names or argu
     assert.ok(!actual.includes(text));
 });
 
+test("Windows shares official CLI names, never batch shims; POSIX requires exact agy", async () => {
+  const windows = createCatalogCacheKey(undefined, "win32");
+  const posix = createCatalogCacheKey(undefined, "linux");
+  for (const name of ["agy", "AGY", "agy.exe", "AGY.EXE", "agy.cmd", "AGY.BAT"]) {
+    const target = (command: string) => ({ scope: "global" as const, launch: { ...launch, command } });
+    const result = await windows(target(`C:\\bin\\${name}`));
+    if (["agy.cmd", "AGY.BAT"].includes(name)) assert.equal(result, undefined);
+    else assert.match(result!, /^v1:[a-f0-9]{64}$/);
+    assert.equal(!!await posix(target(`/bin/${name}`)), name === "agy");
+  }
+});
+
 test("missing, relative and nonstandard executables do not share discovery", async () => {
   assert.equal(await getCatalogCacheKey({ scope: "global" }), undefined);
   for (const command of ["", " ", "agy", "./agy", "bin/agy", "/usr/bin/node", "/usr/bin/env", "/bin/sh", "/opt/bin/agy-wrapper"])

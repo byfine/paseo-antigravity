@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { basename, delimiter, isAbsolute } from "node:path";
+import { isAbsolute, posix, win32 } from "node:path";
 import type { ProviderLaunch, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { modeMetadataFingerprint } from "./vendor";
 
@@ -29,6 +29,7 @@ export const invalidCatalogCwd = "Catalog workspace directory is unavailable.";
 /** A host-owned cache identity, not a second cache or an authentication check. */
 export function createCatalogCacheKey(
   providerId = "better-paseo-antigravity",
+  platform = process.platform,
 ): NonNullable<ProviderRegistration["getCatalogCacheKey"]> {
   return async (target) => {
     // Check even warm hits, forced refreshes and unshared wrapper launches.
@@ -39,12 +40,15 @@ export function createCatalogCacheKey(
           !(await stat(cwd).catch(() => undefined))?.isDirectory())
         throw new Error(invalidCatalogCwd);
     }
-    return catalogDigest(providerId, target.launch);
+    return catalogDigest(providerId, platform, target.launch);
   };
 }
 
-function catalogDigest(providerId: string, launch?: ProviderLaunch): string | undefined {
-  if (!launch || !isAbsolute(launch.command) || basename(launch.command) !== "agy" ||
+function catalogDigest(providerId: string, platform: NodeJS.Platform, launch?: ProviderLaunch): string | undefined {
+  const windows = platform === "win32";
+  const paths = windows ? win32 : posix;
+  if (!launch || !paths.isAbsolute(launch.command) ||
+      !(windows ? /^agy(?:\.exe)?$/i : /^agy$/).test(paths.basename(launch.command)) ||
       launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
     return undefined;
 
@@ -53,11 +57,11 @@ function catalogDigest(providerId: string, launch?: ProviderLaunch): string | un
   // empty or relative entries conservatively retain the old per-target behavior.
   for (const name of pathVariables) {
     const value = launch.env[name];
-    if (value && !isAbsolute(value)) return undefined;
+    if (value && !paths.isAbsolute(value)) return undefined;
   }
   for (const name of pathListVariables) {
     const value = launch.env[name];
-    if (value !== undefined && value.split(delimiter).some(part => !isAbsolute(part)))
+    if (value !== undefined && value.split(paths.delimiter).some(part => !paths.isAbsolute(part)))
       return undefined;
   }
 

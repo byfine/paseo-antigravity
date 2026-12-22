@@ -36,6 +36,8 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 - **Paseo**: `>=0.17.3`
 - **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
 
+On Windows the daemon needs permission to compile and run the helper in its user cache and assign a Job Object. AppLocker, WDAC or PowerShell Constrained Language Mode may block this; startup fails closed rather than running without process cleanup. Use only trusted `.cmd`/`.bat` shims that forward `%*` directly without re-evaluation or delayed expansion. Prefer the official `agy.exe`.
+
 ## Installation
 
 Make sure plugins are enabled on your Paseo daemon (**Settings → Plugins → Enable plugins**).
@@ -253,6 +255,7 @@ Costs and limits:
 - Off by default in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). The daemon reads only `transcript.jsonl` and `.system_generated/swarm/` for this plugin's own local sessions and their native children. It never writes these files, disables native subagents or reroutes their work. Wrapped and remote sessions are excluded. Persisted sessions require a known directory for the registered provider; the plugin does not guess a default account.
 - On hosts with `session.subsession`, `invoke_subagent` and Swarm workers appear as native children with worktree directories and redacted `define_subagent.SystemPrompt`. The Swarm Board agent panel shows current members, tasks, subagents and recent posts via `antigravity.swarm.watch`. Unlike the redacted ACP tool cards, this view can show actual board messages. The optional composer pill previews activity; opening the panel requires host layout support.
 - Turning the switch off stops collection and closes observed children. Re-enabling reads current state and establishes fresh transcript offsets at EOF. It does not replay missed transcript entries. The current board can still contain older posts, and previously published timeline items are not erased.
+- Unchanged idle workers and board snapshots back off to a 3-second polling interval. Tool and turn events reset worker polling; settings and session registration changes wake the board. With settings notifications, a disabled board waits without polling.
 - The composer pill skips subscribing on tabs owned by other providers (via feature-detected `useAgent`) and shares a single subscription with its popover; the server backs off foreign providers (`10s`) and refreshes cached targets periodically (`5s`).
 
 ## Development

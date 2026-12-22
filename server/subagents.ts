@@ -93,6 +93,7 @@ export interface ActivityObserverContext {
 export interface ActivityObserverOptions {
   enabled: () => boolean;
   pollIntervalMs?: number;
+  idlePollMaxMs?: number;
 }
 
 export interface ActivityObserver {
@@ -156,6 +157,7 @@ type ChildLifecycle =
 interface ChildState extends TranscriptOwnerState {
   kind: "subagent" | "swarm";
   swarmName?: string;
+  swarmPhase?: string;
   parentId: string;
   toolCallId: string | null;
   role?: string;
@@ -254,7 +256,11 @@ class ActivityGeneration {
   private suppressTranscriptWakes = false;
   private closed = false;
   private lastSwarmToolAt: number | null = null;
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly idlePollMaxMs: number;
+  private pollDelay: number;
+  private pollChanged = true;
+  private swarmMtime = 0;
   private lane: Promise<void> = Promise.resolve();
   private pollQueued = false;
 
@@ -264,6 +270,8 @@ class ActivityGeneration {
     private readonly options: ActivityObserverOptions,
   ) {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.pollDelay = this.pollIntervalMs;
+    this.idlePollMaxMs = Math.max(this.pollIntervalMs, options.idlePollMaxMs ?? Math.min(3_000, this.pollIntervalMs * 12));
     this.inReplay = context.history === "replay";
     this.baselineSeeded = context.history !== "skip";
     this.rootOwner = {
@@ -300,6 +308,8 @@ class ActivityGeneration {
 
   onToolCall(toolCall: AcpToolCallSnapshot): void {
     if (!this.isActive()) return;
+    this.pollChanged = true;
+    if (this.pollDelay > this.pollIntervalMs) this.syncPollingTimer();
     if (isBoardTool(toolCall.name)) {
       this.lastSwarmToolAt = Date.now();
       this.requestPollAfterActivity();
@@ -529,6 +539,7 @@ class ActivityGeneration {
 
   private requestPollAfterActivity(): void {
     if (this.inReplay || !this.isEnabled()) return;
+    this.pollChanged = true;
     this.schedulePoll();
     this.syncPollingTimer();
   }
@@ -579,25 +590,21 @@ class ActivityGeneration {
     const hasRecentSwarmTool =
       this.lastSwarmToolAt !== null && now - this.lastSwarmToolAt < SWARM_ACTIVITY_GRACE_MS;
 
-    if (!this.baselineSeeded || hasRunningChild || hasPendingInvoke || hasLiveSwarmWorker || hasRecentSwarmTool) {
-      if (!this.pollTimer) {
-        this.pollTimer = setInterval(() => {
-          if (!this.isEnabled()) {
-            this.stopPollingTimer();
-            return;
-          }
-          this.schedulePoll();
-        }, this.pollIntervalMs);
-        this.pollTimer.unref?.();
-      }
-    } else {
-      this.stopPollingTimer();
-    }
+    const busy = !this.baselineSeeded || hasRunningChild || hasPendingInvoke || hasRecentSwarmTool;
+    this.stopPollingTimer();
+    if (!busy && !hasLiveSwarmWorker) return;
+    this.pollDelay = busy || this.pollChanged
+      ? this.pollIntervalMs : Math.min(this.idlePollMaxMs, this.pollDelay * 2);
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      this.schedulePoll();
+    }, this.pollDelay);
+    this.pollTimer.unref?.();
   }
 
   private stopPollingTimer(): void {
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
   }
@@ -642,6 +649,8 @@ class ActivityGeneration {
       this.appDataDir, this.context.nativeSessionId, { signal: this.controller.signal },
     );
     if (!this.isActive() || !state.complete) return false;
+    if (state.mtimeMs !== this.swarmMtime) this.pollChanged = true;
+    this.swarmMtime = state.mtimeMs;
     if (state.status === "missing") return true;
 
     const live = new Set(state.members.filter((m) => m.phase !== "killed").map((m) => m.conversationId));
@@ -650,6 +659,7 @@ class ActivityGeneration {
       if (isOpenChild(child)) await this.drainChildTranscript(child);
       if (!this.isActive()) return false;
       this.closeChildTree(child.id);
+      this.pollChanged = true;
       this.swarmKilledIds.add(child.id);
       this.lastSwarmToolAt = null;
     }
@@ -696,6 +706,8 @@ class ActivityGeneration {
         if (member.workspace !== undefined) child.cwd = member.workspace;
       }
 
+      if (member.phase !== child.swarmPhase) this.pollChanged = true;
+      child.swarmPhase = member.phase;
       if (!options.emit) continue;
 
       if (child.lifecycle.phase === "hidden") {
@@ -732,7 +744,7 @@ class ActivityGeneration {
         return;
       }
     }
-    await this.syncSwarmMembers({ emit: true });
+    if (!await this.syncSwarmMembers({ emit: true })) this.pollChanged = true;
     let progressed = true;
     while (progressed && this.isActive()) {
       progressed = await this.pollOwnersOnce();
@@ -743,6 +755,7 @@ class ActivityGeneration {
       if (finalizeReplay) this.finishReplayTurns();
     }
     this.syncPollingTimer();
+    this.pollChanged = false;
   }
 
   private async pollOwnersOnce(): Promise<boolean> {
@@ -757,6 +770,7 @@ class ActivityGeneration {
       const lines = await owner.reader.readNewLines(this.controller.signal);
       if (lines.length === 0) continue;
       progressed = true;
+      this.pollChanged = true;
       await this.processLines(owner, lines);
     }
     return progressed;
@@ -1235,6 +1249,7 @@ class ActivityGeneration {
     let crossed = false;
     let lines = await child.reader.readNewLines(this.controller.signal);
     while (lines.length > 0 && this.isActive() && isOpenChild(child)) {
+      this.pollChanged = true;
       for (const line of lines) {
         if (!this.isActive() || !isOpenChild(child)) break;
         const step = parseRawStep(line);

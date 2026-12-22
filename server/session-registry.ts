@@ -10,19 +10,29 @@ export class SessionRegistry {
   // Remember exceptions after close, when Paseo may only supply persistence.
   private readonly nonDefault = new Set<string>();
   revision = 0;
+  private changes = new AbortController();
+
+  get revisionSignal(): AbortSignal { return this.changes.signal; }
+
+  private changed(): void {
+    this.revision++;
+    const previous = this.changes;
+    this.changes = new AbortController();
+    previous.abort();
+  }
 
   register(sessionId: string, entry: SessionRegistryEntry): void {
-    this.revision++;
     this.entries.set(sessionId, { ...entry });
     if (entry.nativeSessionId && (entry.observable === false ||
         entry.appDataDir !== this.getDefaultAppDataDir(entry.providerId))) {
       this.nonDefault.add(`${entry.providerId}:${entry.nativeSessionId}`);
     }
+    this.changed();
   }
 
   unregister(sessionId: string, providerId?: string): void {
     if (providerId && this.entries.get(sessionId)?.providerId !== providerId) return;
-    if (this.entries.delete(sessionId)) this.revision++;
+    if (this.entries.delete(sessionId)) this.changed();
   }
 
   get(sessionId: string): SessionRegistryEntry | undefined {
@@ -32,9 +42,9 @@ export class SessionRegistry {
 
   setDefaultAppDataDir(providerId: string, appDataDir: string | null): void {
     if (this.defaultAppDataDirs.get(providerId) === appDataDir) return;
-    this.revision++;
     if (appDataDir) this.defaultAppDataDirs.set(providerId, appDataDir);
     else this.defaultAppDataDirs.delete(providerId);
+    this.changed();
   }
 
   getDefaultAppDataDir(providerId: string): string | undefined {
@@ -47,9 +57,9 @@ export class SessionRegistry {
   }
 
   clear(): void {
-    this.revision++;
     this.nonDefault.clear();
     this.entries.clear();
     this.defaultAppDataDirs.clear();
+    this.changed();
   }
 }

@@ -1621,6 +1621,13 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   assert.equal(subFallbackOpened, 1);
 });
 
+test("Swarm board clipping never splits a UTF-16 emoji before the ellipsis", async () => {
+  const { clipText } = await import(SWARM_BOARD_PANEL_PATH);
+  assert.equal(clipText("a😀bc", 3), "a…");
+  assert.equal(clipText("a😀bc", 4), "a😀…");
+  assert.equal(clipText("a😀", 3), "a😀");
+});
+
 test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, ComposerPill, and popover contracts", async () => {
   const { createSwarmBoardPanel } = (await import(SWARM_BOARD_PANEL_PATH)) as {
     createSwarmBoardPanel: (options: { contract: unknown }) => (props: Record<string, unknown>) => ReactElement | null;
