@@ -1,10 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { DEFAULT_PROVIDER_ID } from "../shared/provider-id";
+
+const root = realpathSync(join(import.meta.dirname, ".."));
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 
 const manifest = JSON.parse(
-  readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"),
+  readFileSync(join(root, "paseo-plugin.json"), "utf8"),
 );
+
+test("manifest, package and default provider share one identity", () => {
+  assert.equal(manifest.id, pkg.name);
+  assert.equal(pkg.name, DEFAULT_PROVIDER_ID);
+});
+
+test("English and Simplified Chinese listings have names and descriptions", () => {
+  for (const [locale, listing] of [["en", manifest], ["zh-CN", manifest.translations["zh-CN"]]]) {
+    for (const key of ["name", "description"]) {
+      assert.ok(typeof listing?.[key] === "string" && listing[key].trim(), `${locale}: missing ${key}`);
+    }
+  }
+});
 
 test("Paseo compatibility keeps the minimum without an upper bound", () => {
   // Do not exclude newer daemons (such as 0.18.0) without a known API break.
@@ -14,14 +32,34 @@ test("Paseo compatibility keeps the minimum without an upper bound", () => {
 
 test("manifest icon and listing media assets exist inside the plugin directory", () => {
   assert.equal(manifest.icon, "icon.png");
-  assert.ok(existsSync(new URL(`../${manifest.icon}`, import.meta.url)));
   assert.deepEqual(manifest.media, [
     "assets/settings-screen.png",
     "assets/plan-quota-usage.png",
     "assets/sse-stall-recovery.png",
   ]);
-  for (const asset of manifest.media as string[]) {
-    assert.ok(!asset.startsWith("/") && !asset.includes(".."), `unsafe asset path: ${asset}`);
-    assert.ok(existsSync(new URL(`../${asset}`, import.meta.url)), `missing media asset: ${asset}`);
+  const seen = new Set<string>();
+  for (const asset of [manifest.icon, ...manifest.media]) {
+    assert.ok(typeof asset === "string" && asset.length > 0 &&
+      !asset.startsWith("/") && !asset.includes("..") && !/[\\:]/.test(asset), `unsafe asset path: ${asset}`);
+    const path = realpathSync(join(root, asset));
+    const rel = relative(root, path);
+    assert.ok(!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`), `asset escapes plugin: ${asset}`);
+    assert.ok(statSync(path).isFile(), `not a regular file: ${asset}`);
+    assert.ok(!seen.has(path), `duplicate asset: ${asset}`);
+    seen.add(path);
   }
 });
+
+const installCommand = /\b(?:paseo\s+plugin\s+(?:add|install)|npm\s+(?:install|i)|pnpm\s+(?:add|install))\b/i;
+
+for (const file of ["OVERVIEW.md", "OVERVIEW.zh-CN.md"]) {
+  test(`${file} is nonempty, omits installation commands and contains valid JSON examples`, () => {
+    const markdown = readFileSync(join(root, file), "utf8");
+    assert.ok(markdown.trim(), `${file} is empty`);
+    assert.doesNotMatch(markdown, installCommand);
+    const blocks = /^[ \t]*(`{3,}|~{3,})[ \t]*json\b[^\r\n]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim;
+    for (const match of markdown.matchAll(blocks)) {
+      assert.doesNotThrow(() => JSON.parse(match[2]), `invalid JSON in ${file} at offset ${match.index}`);
+    }
+  });
+}
