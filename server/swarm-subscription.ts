@@ -141,15 +141,18 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       watching = AbortSignal.any([signal, deps.registry.revisionSignal]);
     });
 
-    const pushIfChanged = async (event: SwarmWatchEvent, current: () => boolean): Promise<void> => {
-      if (!current()) return;
+    const pushIfChanged = async (event: SwarmWatchEvent, current: () => boolean): Promise<boolean> => {
+      if (!current()) return false;
       const serialized = JSON.stringify(event);
-      if (serialized === lastSerialized) return;
+      if (serialized === lastSerialized) return true;
       try {
         await context.push(event);
-        if (current()) lastSerialized = serialized;
+        if (!current()) return false;
+        lastSerialized = serialized;
+        return true;
       } catch {
         // Subscription may close concurrently while pushing.
+        return false;
       }
     };
 
@@ -206,9 +209,11 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
         if (!enabled && target) reset();
         const previous = lastSerialized;
         if (!enabled) {
-          await pushIfChanged({ status: "disabled" }, current);
+          const delivered = await pushIfChanged({ status: "disabled" }, current);
           if (!current()) continue;
-          await waitForNextPoll(deps.onEnabledChange ? undefined : nextDelay(previous === lastSerialized), activeSignal);
+          const interval = delivered && deps.onEnabledChange
+            ? undefined : nextDelay(delivered && previous === lastSerialized);
+          await waitForNextPoll(interval, activeSignal);
           continue;
         }
 

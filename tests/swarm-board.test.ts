@@ -435,6 +435,43 @@ test("disabled board sleeps without a timer, idle polls back off and registry or
   assert.equal(checks, final);
 });
 
+test("a failed disabled push retries before sleeping without a timer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const registry = new SessionRegistry();
+  registry.register("live", { providerId, nativeSessionId: "n", cwd: "/", appDataDir: "/dir" });
+  const events: SwarmWatchEvent[] = [];
+  const controller = new AbortController();
+  const context = fakeContext(async () => ({ provider: providerId, runtimeInfo: { sessionId: "live" } }), events, controller.signal);
+  let enabled = true, attempts = 0, wake!: () => void;
+  const handler = createSwarmWatchHandler({
+    registry, isEnabled: () => enabled, pollIntervalMs: 10, readState: async () => snapshot,
+    onEnabledChange: listener => { wake = listener; return () => {}; },
+  });
+  const running = handler({ agentId: "a" }, { ...context, push: async event => {
+    if (event.status === "disabled" && ++attempts === 1) throw new Error("temporary failure");
+    events.push(event);
+  } });
+  t.after(async () => { controller.abort(); await running; });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  assert.equal(events.at(-1)?.status, "active");
+  enabled = false;
+  wake();
+  await flush();
+  assert.equal(attempts, 1);
+  assert.equal(events.at(-1)?.status, "active");
+  const count = timers.mock.callCount();
+  t.mock.timers.tick(10);
+  await flush();
+  assert.equal(attempts, 2);
+  assert.deepEqual(events.map(event => event.status), ["active", "disabled"]);
+  t.mock.timers.tick(10000);
+  await flush();
+  assert.equal(timers.mock.callCount(), count);
+  assert.equal(attempts, 2);
+});
+
 test("without a settings listener disabled polling backs off to the configured limit", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const timers = t.mock.method(globalThis, "setTimeout");
