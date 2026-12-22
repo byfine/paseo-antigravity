@@ -36,7 +36,7 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 - **Paseo**: `>=0.17.3`
 - **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
 
-On Windows the daemon needs permission to compile and run the helper in its user cache and assign a Job Object. AppLocker, WDAC or PowerShell Constrained Language Mode may block this; startup fails closed rather than running without process cleanup. Use only trusted `.cmd`/`.bat` shims that forward `%*` directly without re-evaluation or delayed expansion. Prefer the official `agy.exe`.
+On Windows the daemon needs permission to compile and run the helper in its user cache and assign a Job Object. AppLocker, WDAC or PowerShell Constrained Language Mode may block this; startup fails closed rather than running without process cleanup. Use only trusted `.cmd`/`.bat` shims that forward `%*` directly without re-evaluation or delayed expansion. Batch shims reject arguments containing a backslash immediately before a double quote. Prefer the official `agy.exe`.
 
 ## Installation
 

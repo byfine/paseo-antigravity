@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  type Stats,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -79,14 +82,22 @@ function compileWithPowerShell(out: string): Promise<void> {
   });
 }
 
-export function helperDirectory(local = process.env.LOCALAPPDATA, home = homedir) {
-  const base = local?.trim();
-  if (base && isAbsolute(base)) return join(base, "better-paseo-antigravity", "helpers");
+// Resolve OS-managed aliases only. Never canonicalize the plugin-owned suffix.
+function systemDirectory(get: () => string | undefined) {
   try {
-    const profile = home().trim();
-    if (isAbsolute(profile)) return join(profile, ".cache", "better-paseo-antigravity", "helpers");
-  } catch { /* No user profile available. */ }
-  return join(tmpdir(), "better-paseo-antigravity-helpers");
+    const base = get()?.trim();
+    if (base && isAbsolute(base) && statSync(base).isDirectory()) return realpathSync(base);
+  } catch { /* Try the next system location without exposing paths. */ }
+}
+
+export function helperDirectory(local = process.env.LOCALAPPDATA, home = homedir) {
+  const base = systemDirectory(() => local);
+  if (base) return join(base, "better-paseo-antigravity", "helpers");
+  const profile = systemDirectory(home);
+  if (profile) return join(profile, ".cache", "better-paseo-antigravity", "helpers");
+  const temp = systemDirectory(tmpdir);
+  if (!temp) throw failure("no usable cache directory");
+  return join(temp, "better-paseo-antigravity-helpers");
 }
 
 // Check each component before creating the next one, including Windows junctions.
@@ -127,6 +138,13 @@ function removeFile(path: string) {
   if (regular(path)) unlinkSync(path);
 }
 
+// Another daemon may already have reclaimed the stale lock and taken its place.
+function sameLock(path: string, expected: Stats) {
+  const current = lstatSync(path, { throwIfNoEntry: false });
+  return current && !current.isSymbolicLink() && current.isDirectory() &&
+    current.dev === expected.dev && current.ino === expected.ino && current.mtimeMs === expected.mtimeMs;
+}
+
 /** Compile once per source version. Only publish a verified pair, even across daemon processes. */
 export async function compileHelper(
   dir: string,
@@ -146,20 +164,33 @@ export async function compileHelper(
     for (;;) {
       try { mkdirSync(lock); break; }
       catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() >= deadline)
+          throw failure("cache lock unavailable");
         const held = lstatSync(lock, { throwIfNoEntry: false });
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || (held && !held.isDirectory()) ||
-            Date.now() >= deadline) throw failure("cache lock unavailable");
+        if (!held) continue;
+        if (held.isSymbolicLink() || !held.isDirectory()) throw failure("unsafe cache lock");
+        if (Date.now() - held.mtimeMs > COMPILE_TIMEOUT_MS + 10_000) {
+          try {
+            if (sameLock(lock, held)) rmdirSync(lock); // Empty directories only.
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw failure("cache lock unavailable");
+          }
+          continue;
+        }
         await sleep(50);
         ensureDirectory(dir);
         if (valid(target)) return target;
       }
     }
+    const owned = lstatSync(lock);
+    if (owned.isSymbolicLink() || !owned.isDirectory()) throw failure("unsafe cache lock");
     try {
       if (valid(target)) return target;
       removeFile(target);
       removeFile(target + ".sha256");
       await deps.compile(partial);
       ensureDirectory(dir);
+      if (!sameLock(lock, owned)) throw failure("cache lock changed");
       const sum = digest(partial);
       if (!sum) throw failure("compile produced no valid executable");
       if (valid(target)) return target;
@@ -184,7 +215,7 @@ export async function compileHelper(
         try {
           removeFile(partial);
           removeFile(checksum);
-        } finally { rmdirSync(lock); }
+        } finally { if (sameLock(lock, owned)) rmdirSync(lock); }
       } catch { /* Best effort only; never follow a replaced path. */ }
     }
   } catch (error) {
@@ -222,10 +253,12 @@ export function quoteWindowsArg(arg: string): string {
 
 // Like Rust std's batch quoting: cmd parses the line before a trusted shim
 // forwards %* to the CRT. Keep metacharacters inside quotes on both passes,
-// double literal quotes and double backslash runs before quotes. With extensions
+// double literal quotes and trailing backslashes. With extensions
 // enabled, an empty CD substring prevents adjacent % signs forming a variable.
 function batchArg(arg: string) {
-  const quoted = arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, "$1$1");
+  // A backslash immediately before a quote is ambiguous after cmd forwards %*.
+  if (/\\"/.test(arg)) throw failure("unsupported backslash before quote in batch argument");
+  const quoted = arg.replaceAll('"', '""').replace(/(\\+)$/, "$1$1");
   return '"' + quoted.replaceAll("%", "%%cd:~,%") + '"';
 }
 

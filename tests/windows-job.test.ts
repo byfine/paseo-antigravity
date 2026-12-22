@@ -2,7 +2,10 @@ import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
+  renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -64,6 +67,16 @@ test("batch shims use a single quoted command with literal metacharacters and di
   assert.throws(() => windowsCommandLine("agy.cmd", ["x".repeat(8192)]), WindowsHelperError);
 });
 
+test("batch shims reject backslash-quote runs without exposing the argument; native argv stays supported", () => {
+  for (const arg of ['a\\"b', 'a\\" & echo ok', 'a\\\\"b', 'a\\\\\\"b']) {
+    for (const shim of ["agy.cmd", "agy.BAT"]) {
+      assert.throws(() => windowsCommandLine(shim, ["acp", arg]),
+        (e: Error) => e instanceof WindowsHelperError && !e.message.includes(arg));
+    }
+    assert.equal(windowsCommandLine("agy.exe", [arg]), "agy.exe " + quoteWindowsArg(arg));
+  }
+});
+
 // --- helper preparation (portable: compile is stubbed unless noted) ---
 
 const checksum = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
@@ -79,7 +92,77 @@ test("helper directory prefers absolute local app data, profile cache, then a de
   const suffix = join("better-paseo-antigravity", "helpers");
   assert.equal(helperDirectory(root), join(root, suffix));
   assert.equal(helperDirectory("relative", () => root), join(root, ".cache", suffix));
-  assert.equal(helperDirectory(" ", () => { throw Error(); }), join(tmpdir(), "better-paseo-antigravity-helpers"));
+  assert.equal(helperDirectory(join(root, "missing"), () => root), join(root, ".cache", suffix));
+  const file = join(root, "file");
+  writeFileSync(file, "not a directory");
+  assert.equal(helperDirectory(file, () => root), join(root, ".cache", suffix));
+  assert.equal(helperDirectory(" ", () => { throw Error(); }), join(realpathSync(tmpdir()), "better-paseo-antigravity-helpers"));
+});
+
+test("system directory aliases resolve before the plugin-owned cache path is created", async t => {
+  const root = tempDir(t);
+  const alias = join(tempDir(t), "profile");
+  symlinkSync(root, alias, "junction");
+  for (const [dir, base] of [[helperDirectory(alias), root], [helperDirectory("", () => alias), join(root, ".cache")]]) {
+    assert.equal(dir, join(base, "better-paseo-antigravity", "helpers"));
+    published(dir, await compileHelper(dir, stub));
+  }
+});
+
+test("an abandoned empty lock is reclaimed before waiting for the compiler", { timeout: 3000 }, async t => {
+  const dir = tempDir(t);
+  const path = await compileHelper(dir, stub);
+  rmSync(path);
+  const lock = path + ".lock";
+  mkdirSync(lock);
+  const stale = new Date(Date.now() - 71_000);
+  utimesSync(lock, stale, stale);
+  let started = false;
+  const build = compileHelper(dir, { ...stub, compile: async out => { started = true; await stub.compile(out); } });
+  assert.equal(started, true);
+  published(dir, await build);
+});
+
+test("a displaced compiler neither publishes nor removes a replacement lock", async t => {
+  const dir = tempDir(t);
+  const path = await compileHelper(dir, stub);
+  rmSync(path);
+  const lock = path + ".lock";
+  await assert.rejects(compileHelper(dir, {
+    ...stub,
+    compile: async out => {
+      renameSync(lock, lock + ".old");
+      mkdirSync(lock);
+      await stub.compile(out);
+    },
+  }), WindowsHelperError);
+  assert.equal(existsSync(path), false);
+  assert.ok(lstatSync(lock).isDirectory());
+});
+
+test("stale nonempty locks, files and links are never removed or followed", { timeout: 3000 }, async t => {
+  for (const kind of ["nonempty", "file", "link"]) {
+    const dir = tempDir(t);
+    const path = await compileHelper(dir, stub);
+    rmSync(path);
+    const lock = path + ".lock";
+    const outside = tempDir(t);
+    const stale = new Date(Date.now() - 71_000);
+    if (kind === "link") {
+      utimesSync(outside, stale, stale);
+      symlinkSync(outside, lock, "junction");
+    } else {
+      if (kind === "nonempty") mkdirSync(lock);
+      writeFileSync(kind === "file" ? lock : join(lock, "marker"), "untouched");
+      utimesSync(lock, stale, stale);
+    }
+    await assert.rejects(compileHelper(dir, stub), WindowsHelperError);
+    if (kind === "link") {
+      assert.ok(lstatSync(lock).isSymbolicLink());
+      assert.deepEqual(readdirSync(outside), []);
+    } else assert.equal(readFileSync(kind === "file" ? lock : join(lock, "marker"), "utf8"), "untouched");
+    assert.equal(existsSync(path), false);
+  }
 });
 
 test("job cache rebuilds missing, damaged and mismatched pairs, including non-PE with matching hash", async t => {
