@@ -1,4 +1,5 @@
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,9 +19,11 @@ import {
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
   USAGE_QUOTA_DEFAULTS,
+  type localActivitySettingsSchema,
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
-import { swarmWatch } from "../shared/swarm.ts";
+import { swarmWatch, type SwarmWatchEvent } from "../shared/swarm.ts";
+import type { createSwarmWatchHandler } from "../server/swarm-subscription.ts";
 
 test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "antigravity-home-"));
@@ -40,6 +43,8 @@ test("registers configured providers with shared settings and owner-scoped usage
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
   const handledContracts: unknown[] = [];
+  let watch!: ReturnType<typeof createSwarmWatchHandler>;
+  let emitActivityState!: (state: PluginSettingsState<typeof localActivitySettingsSchema>) => void;
   let unsubscribed = 0;
   let emitUsageState:
     | ((state: PluginSettingsState<typeof usageQuotaSettingsSchema>) => void)
@@ -66,6 +71,8 @@ test("registers configured providers with shared settings and owner-scoped usage
           subscribe: (listener: (state: unknown) => void) => {
             if (definition.id === "usage-quota") {
               emitUsageState = listener as typeof emitUsageState;
+            } else if (definition.id === "local-activity") {
+              emitActivityState = listener;
             }
             return () => {
               unsubscribed++;
@@ -82,6 +89,7 @@ test("registers configured providers with shared settings and owner-scoped usage
       handle(contract: unknown, handler: unknown) {
         assert.equal(typeof handler, "function");
         handledContracts.push(contract);
+        if (contract === swarmWatch) watch = handler as typeof watch;
       },
     },
     {
@@ -109,6 +117,46 @@ test("registers configured providers with shared settings and owner-scoped usage
     ],
   );
   assert.deepEqual(handledContracts, [swarmWatch]);
+
+  await t.test("registered Swarm watch responds to local activity changes until aborted", async (t) => {
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const events: SwarmWatchEvent[] = [];
+    const refreshed: string[] = [];
+    const done = watch({ agentId: "agent-1" }, {
+      signal: controller.signal,
+      push: async event => { events.push(event); },
+      paseo: {
+        agents: {
+          ref: (id: string) => ({
+            refresh: async () => {
+              refreshed.push(id);
+              return { provider: "other" };
+            },
+          }),
+        },
+      } as unknown as Parameters<typeof watch>[1]["paseo"],
+    });
+    await setImmediate();
+    assert.deepEqual(events, [{ status: "disabled" }]);
+    assert.deepEqual(refreshed, []);
+
+    // A setting notification wakes both the disabled wait and the long foreign-provider poll.
+    emitActivityState({ status: "ready", revision: "on", values: { enabled: true } });
+    await setImmediate();
+    assert.deepEqual(refreshed, ["agent-1"]);
+    assert.deepEqual(events.at(-1), { status: "inactive" });
+    emitActivityState({ status: "ready", revision: "off", values: { enabled: false } });
+    await setImmediate();
+    assert.deepEqual(events, [{ status: "disabled" }, { status: "inactive" }, { status: "disabled" }]);
+
+    controller.abort();
+    await done;
+    emitActivityState({ status: "ready", revision: "on-again", values: { enabled: true } });
+    await setImmediate();
+    assert.equal(events.length, 3);
+    assert.deepEqual(refreshed, ["agent-1"]);
+  });
 
   assert.equal(providers.length, 1 + ids.length);
   const registration = providers[0]!;
