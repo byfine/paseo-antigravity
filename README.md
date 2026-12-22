@@ -1,5 +1,13 @@
 # Better Paseo Antigravity
 
+[![CI](https://github.com/robbin/paseo-antigravity/actions/workflows/ci.yml/badge.svg)](https://github.com/robbin/paseo-antigravity/actions/workflows/ci.yml)
+[![Windows CI](https://github.com/robbin/paseo-antigravity/actions/workflows/windows.yml/badge.svg)](https://github.com/robbin/paseo-antigravity/actions/workflows/windows.yml)
+[![Release](https://img.shields.io/github/v/release/robbin/paseo-antigravity)](https://github.com/robbin/paseo-antigravity/releases)
+[![License](https://img.shields.io/github/license/robbin/paseo-antigravity)](./LICENSE)
+[![Paseo](https://img.shields.io/badge/Paseo-%3E%3D0.17.3-0f766e)](https://paseo.sh/plugins/robbin/better-paseo-antigravity)
+
+English | [中文介绍 (OVERVIEW.zh-CN.md)](./OVERVIEW.zh-CN.md)
+
 A stability-first [Paseo](https://paseo.sh) plugin providing a hardened ACP provider and plan-quota usage source (`better-paseo-antigravity`) for Google's official Antigravity CLI (`agy acp` / `agy -p /usage`).
 
 ## Built for Long-Session Reliability
@@ -21,6 +29,38 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 ![Guarded SSE stall auto-recovery in Paseo](./assets/sse-stall-recovery.png)
 
 *Live timeline view when guarded SSE stall recovery cancels a stalled upstream stream and resumes cleanly.*
+
+## Requirements
+
+- **OS**: macOS, Linux or Windows (Windows uses a Job Object helper compiled once with the built-in PowerShell `Add-Type`)
+- **Paseo**: `>=0.17.3`
+- **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
+
+## Installation
+
+Make sure plugins are enabled on your Paseo daemon (**Settings → Plugins → Enable plugins**).
+
+### Via Paseo App (Settings)
+
+1. Open Paseo and go to **Settings → Plugins → Plugin source**.
+2. Paste the repository URL or Git shorthand:
+   - `https://github.com/robbin/paseo-antigravity`
+   - or `git:robbin/paseo-antigravity`
+3. Click **Install plugin**.
+
+### Via Paseo CLI
+
+```bash
+paseo plugin install git:robbin/paseo-antigravity
+```
+
+To update later:
+
+```bash
+paseo plugin update better-paseo-antigravity
+```
+
+### Failure Modes & Handling
 
 | Failure mode | How Better Paseo Antigravity handles it |
 | --- | --- |
@@ -96,36 +136,6 @@ The wrapper consumes internal continuation `session.prompt_result` receipts afte
 If recovery is blocked or exhausted: note the time and last activity, press Stop if still running, and reopen/restore only if the connection closed. Check completed actions before manually continuing. Sending a new message overrides pending recovery but can itself queue or replace work. The anti-duplication prompt is a model instruction, not an exactly-once execution guarantee.
 
 Background guards have two scopes. Ordinary non-daemon background `run_command`, `invoke_subagent` and one-shot `schedule` protect the current turn. Only after native `end_turn` and normal SDK completion without cancellation/replacement does the next user turn clear them. Field evidence from `agy 1.5.18` shows such jobs can finish by independent system callback without a same-call numeric exit update. Live `IsDaemon === true` or periodic `schedule` with nonempty `CronExpression` keep transport-scoped protection until an explicit same-call numeric exit/terminal update or transport closure. History replay never creates background guards, including from old daemon/cron records; restored jobs need new live evidence. Abnormal endings do not discharge turn scopes. Unknown background work cannot be proven absent through ACP, and manual intervention may still be necessary. Fully silent thinking beyond the threshold is also indistinguishable from a stall when all gates pass. See [the design and SDK contract notes](./docs/sse-stall-recovery.md). A source change does not update the plugin already loaded in the daemon.
-
-## Requirements
-
-- **OS**: macOS, Linux or Windows (Windows uses a Job Object helper compiled once with the built-in PowerShell `Add-Type`)
-- **Paseo**: `>=0.17.3`
-- **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
-
-## Installation
-
-Make sure plugins are enabled on your Paseo daemon (**Settings → Plugins → Enable plugins**).
-
-### Via Paseo App (Settings)
-
-1. Open Paseo and go to **Settings → Plugins → Plugin source**.
-2. Paste the repository URL or Git shorthand:
-   - `https://github.com/robbin/paseo-antigravity`
-   - or `git:robbin/paseo-antigravity`
-3. Click **Install plugin**.
-
-### Via Paseo CLI
-
-```bash
-paseo plugin install git:robbin/paseo-antigravity
-```
-
-To update later:
-
-```bash
-paseo plugin update better-paseo-antigravity
-```
 
 ## Usage
 

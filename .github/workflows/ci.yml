@@ -19,9 +19,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           fetch-depth: ${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}
@@ -42,12 +42,15 @@ jobs:
           fi
           git diff --check "$BASE_SHA" "$HEAD_SHA"
       - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts
+      - name: Check release metadata
+        if: matrix.os == 'ubuntu-latest'
+        run: pnpm check:release
       - run: pnpm typecheck
       - name: pnpm test:coverage (SDK 0.17.3)
         run: pnpm test:coverage

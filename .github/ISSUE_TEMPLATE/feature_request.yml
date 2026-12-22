@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a stability improvement or supported ACP/Paseo enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: Describe the reliability or workflow gap you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected behavior and how it fits the official agy ACP contract.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Environment & alternatives
+      description: Paseo / agy versions, OS, and any workarounds considered.
