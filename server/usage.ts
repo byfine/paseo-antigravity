@@ -147,8 +147,8 @@ function resetTime(value: string | null | undefined): string | null {
 function accountKey(env: ProviderLaunch["env"]): string {
   return hashAccountKey(
     path.resolve(
-      env.ANTIGRAVITY_HOME ??
-        path.join(env.HOME ?? homedir(), ".gemini", "antigravity-cli"),
+      env.ANTIGRAVITY_HOME?.trim() ||
+        path.join(env.HOME?.trim() || env.USERPROFILE?.trim() || homedir(), ".gemini", "antigravity-cli"),
     ),
   );
 }

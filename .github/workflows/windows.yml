@@ -5,7 +5,11 @@ name: windows
 # with a stated reason, so any other failure fails this job.
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: windows-${{ github.ref }}
@@ -14,16 +18,15 @@ concurrency:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v6
         with:
-          version: 10
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
+      - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts
       # The pipe-lifecycle tests build a native (non-.NET) CLI fixture with gcc;

@@ -1,5 +1,52 @@
 # Better Paseo Antigravity validation
 
+## 0.16.1 release: Windows compatibility & helper hardening, long-session cleanup, idle backoff and dual-SDK type checks
+
+- Windows compatibility and Job Object helper hardening (`server/windows-job.ts`, `server/catalog-cache-key.ts`, `server/usage.ts`):
+  - `server/windows-job.ts`: stores compiled Job Object helpers under a canonicalized user cache root (`LOCALAPPDATA`, profile `.cache`, or temp fallback), rejects symlinks/reparse points inside the plugin-owned cache path, verifies PE header and SHA-256 sidecar before reuse, reclaims stale empty lock directories while preventing displaced compilers from publishing or removing a replacement lock, and wraps trusted `.cmd`/`.bat` shims via `cmd.exe /e:on /v:off /d /s /c` with injection-safe quoting (failing closed on `\"` and control characters).
+  - `server/catalog-cache-key.ts`: recognizes `agy` and `agy.exe` (case-insensitively) on Windows while keeping `.cmd`/`.bat` shims on per-target discovery, matches path environment variables case-insensitively on Windows, and requires fully qualified drive-root or UNC paths (rejecting drive-relative `\...` paths).
+  - `server/usage.ts`: falls back through non-empty `ANTIGRAVITY_HOME`, `HOME`, `USERPROFILE`, and `homedir()` for `accountKey(env)`.
+- Long-session resource cleanup, idle polling backoff and UI clipping (`server/meta-tool-calls.ts`, `server/watch.ts`, `server/subagents.ts`, `server/swarm-subscription.ts`, `server/session-registry.ts`, `client/swarm-board-panel.tsx`):
+  - `MetaToolCalls` separates active pending calls from retired terminal identities (FIFO-capped at 4,096 without `input`), releasing completed tool payloads while preserving sparse approval restoration and lasting-option filtering across 4,096+ completed calls.
+  - `Watch` demotes ended-turn `messages` entries to `"retired"` so old `Turn` objects are released while retaining late-echo protection.
+  - `local-activity` worker polling and Swarm Board subscriptions back off exponentially to 3 seconds when unchanged and idle, resetting immediately on tool/turn/settings/registry changes; a disabled board waits without a polling timer once the `disabled` notification has been delivered (retrying if delivery fails).
+  - `clipText` in `client/swarm-board-panel.tsx` strips trailing lone UTF-16 high surrogates before appending `…`.
+- Dual-SDK engineering guardrails and release hygiene (`tsconfig.sdk-current.json`, `tsconfig.client.sdk-current.json`, `package.json`, `tests/sdk-current/register.ts`, `tests/sdk-current/package.json`, `tests/architecture.test.ts`, `OVERVIEW*.md`, `README.md`, `CHANGELOG.md`, `.github/ISSUE_TEMPLATE/config.yml`):
+  - `pnpm typecheck` now checks both server and client against SDK `0.17.3` and SDK `0.22.0`; `tests/sdk-current/register.ts` also redirects `/client` and `/client/ui`; coverage includes `client/**/*.ts`; `tests/sdk-current` overrides `i18next` to `>=26.3.4` (`27.2.16`) to resolve Dependabot #1; documentation lists all four settings documents (including `local-activity`); test paths in `tests/prompt-sanitize.test.ts` are neutralized.
+- Automated checks passed on Ubuntu (`51080653991`) and Windows (`51080653528`) GitHub Actions (Node 24, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `pnpm check:release`, and `git diff --check`), plus local macOS runs. Ubuntu/macOS runs skipped 11 Windows-only tests; Windows runs skipped 12 (`0.17.3`) / 13 (`0.22.0`) POSIX-only tests while running real PowerShell `Add-Type`, native `gcc` pipe fixtures, and trusted `.cmd` shim Job Object tests. These are offline fixture checks, not live-account or interactive desktop/mobile UI validation.
+
+| Platform / SDK | Passed | Failed | Skipped | Lines | Branches | Functions | Per-file gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Ubuntu / 0.17.3 | 1112 | 0 | 11 | 98.90% | 93.05% | 96.44% | 40/40 (lowest `server/windows-job.ts` 89.73%) |
+| Ubuntu / 0.22.0 | 1154 | 0 | 11 | 98.94% | 93.11% | 96.64% | 40/40 (lowest `server/windows-job.ts` 89.73%) |
+| Windows / 0.17.3 | 1111 | 0 | 12 | 99.05% | 93.20% | 96.65% | 40/40 (lowest `client/swarm-pill.tsx` 96.64%) |
+| Windows / 0.22.0 | 1152 | 0 | 13 | 99.10% | 93.20% | 96.85% | 40/40 (lowest `client/swarm-pill.tsx` 96.64%) |
+
+## 0.16.0 release: engineering charter, Apache-2.0 license, architecture boundaries and full-source per-file coverage
+
+- Zero production behavior changes relative to `v0.15.1` (all 40 production source files under `index.server.ts`, `index.client.tsx`, `server/`, `client/`, and `shared/` are unchanged).
+- Full-source coverage and per-file floor (`scripts/coverage-reporter.mjs`, `tests/coverage-reporter.test.ts`, `package.json`): expanded both SDK coverage runs (`0.17.3` and `0.22.0`) to all 40 production files (adding `index.server.ts`, `index.client.tsx`, and `client/**/*.tsx`), preserving global minimums (95% lines / 90% branches / 92% functions) while enforcing exact 40-file completeness, fail-closed missing-event checks, and an 80% per-file line floor (with a named 70% POSIX floor for `server/windows-job.ts`; 80% on Windows). `--enable-source-maps` is intentionally omitted because Node `24.24.0` + `tsx` throws `ERR_SOURCE_MAP_CORRUPT` across parallel `node --test` coverage workers (`51040500198`, `51040500178`).
+- Automated boundary and listing enforcement (`tests/architecture.test.ts`, `tests/manifest.test.ts`): static TypeScript AST + transpiled runtime dual-graph checks verify zero cycles (Tarjan SCC), strict `server/`/`client/`/`shared/` isolation, root entry-point limits, no HTML/DOM usage in client code or `tsconfig*.json`, asset path containment, and bilingual `OVERVIEW*.md` install-command and JSON validation.
+- Engineering charter, licensing, toolchain, CI, and release checks: added `AGENTS.md`, root `LICENSE` (Apache-2.0, retaining `LICENSE-Paseo`), `.node-version` (`24`), pinned `packageManager` (`pnpm@10.33.2`) and `engines.node` (`>=24`), expanded `.gitignore`, minimal-permission CI workflows (`permissions: contents: read`, `persist-credentials: false`, `main` push + PR triggers, Ubuntu commit-range `git diff --check`), `pnpm check`, and read-only `scripts/check-release.mjs` (`tests/check-release.test.ts`), plus added tests for registered Swarm surfaces, settings revisions/reloads, and `quoteWindowsArg`.
+- Automated checks passed on Ubuntu, macOS, and Windows GitHub Actions (Node `24.24.0`, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, and Ubuntu whitespace check; CI runs `51041864398` and `51041864498`). macOS local runs skipped 10 Windows-only tests. These are offline fixture checks, not live-account or interactive desktop/mobile UI validation.
+
+| SDK | Passed | Failed | Lines | Branches | Functions | Per-file gate |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 0.17.3 | 1085 | 0 | 98.91% | 93.07% | 96.26% | 40/40 (lowest `server/windows-job.ts` 86.90%) |
+| 0.22.0 | 1127 | 0 | 98.94% | 93.09% | 96.46% | 40/40 (lowest `server/windows-job.ts` 86.90%) |
+
+## 0.15.1 release: chat-history slash neutralization and local-activity hardening (#27, #28)
+
+- Pure ACP transport sanitization (`server/prompt-sanitize.ts`, `server/transport.ts`): tracks advertised commands from inbound `available_commands_update` frames per native session (plus built-in fallback commands) and replaces standalone known slash commands inside `<chat-history-summary>...</chat-history-summary>` blocks with fullwidth solidus (`／`) on both normal `session/prompt` and wire `steerPrompt`, without reading local session files or adding settings/UI. Leaves text outside the block, URLs (including Unicode domains, IPv6, and query parameters), multi-segment POSIX/Unicode paths, Unicode filename extensions, non-text blocks, and malformed block entries untouched.
+- Local-activity follow-ups (`server/provider.ts`, `server/swarm-state.ts`, `server/swarm-subscription.ts`, `client/swarm-pill.tsx`): defers initial `observer.onReady()` briefly past `session.ready` (500ms default, flushed immediately on the first `session.prompt` and canceled on `session.closed`/connection close), clears `linkedCalls` and unemitted `buffered` child events on `local-activity` disable so rapid `off -> on -> off` / `on -> off -> on` toggles within the delay window never leak stale descriptors, extends per-subscription `SwarmStateCache` (with `{ path, size, mtimeMs, ctimeMs, ino }` stamps and `children` Map staging clones) to root and child transcript scans while keeping `openActivityFile` symlink/boundary checks on every poll, and updates the Swarm composer popover with a `ScrollView` body, pinned footer button, clickable rows/cards, case-insensitive `role`/`name` coordinator detection, and truncated long labels.
+- Cross-platform test stability: unified single-hook async `t.after` cleanup in `tests/prompt-sanitize.test.ts` and `tests/provider-subsession-integration.test.ts` (avoiding FIFO `EPERM` leaks on Windows), synchronized `tests/subagents-swarm.test.ts` against the active worker turn before `onClose()`, and added cache identity/symlink/isolation and combined readiness+sanitize regressions.
+- Automated checks passed on macOS, Ubuntu and Windows GitHub Actions (Node 24, `pnpm typecheck`, `pnpm test:coverage`, `pnpm test:coverage:current`, `git diff --check`; CI runs `51026750861` and `51026750890`). macOS local runs skipped 10 Windows-only tests. These are not live-account or interactive desktop/mobile UI validation.
+
+| SDK | Passed | Failed | Lines | Branches | Functions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.17.3 | 1059 | 0 | 98.92% | 94.08% | 96.16% |
+| 0.22.0 | 1101 | 0 | 99.00% | 94.18% | 96.40% |
+
 ## 0.15.0 release: native wire steer, opt-in local subsessions and Swarm Board (#23, #24, #25, #26)
 
 - Both SDK suites (`0.17.3` and `0.22.0`) use mock ACP processes and temporary local files. The wire-steer tests cover negotiated capabilities, single-prompt ownership, ordered handoff, timeouts, Stop, SDK fallback and bounded tracking of unanswered steer RPCs after abnormal predecessor termination. Only live `swarm(action:add)` and `swarm_wait` establish board-related background guards. Parent and child cards, sparse updates and native board approval inputs redact board content independently of monitoring.

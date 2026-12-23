@@ -2,6 +2,7 @@ import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { McpProxy } from "./mcp-proxy";
 import { parseCall, TOOL_CALL, TOOL_SEARCH } from "./mcp-tools";
 
+const MAX_REMEMBERED_CALLS = 4_096;
 const WIRE_PREFIX = "mcp_paseo_";
 const META_CALL = WIRE_PREFIX + TOOL_CALL;
 const WRAPPER = "call_mcp_tool";
@@ -23,9 +24,22 @@ interface Remembered {
  * A sparse approval or update can omit both the name and the input.
  */
 export class MetaToolCalls {
-  private calls = new Map<string, Remembered>();
+  // Only completed identities are expendable. Sparse approvals still need the
+  // full active call to display its arguments and restrict lasting grants.
+  private active = new Map<string, Remembered>();
+  private retired = new Map<string, Omit<Remembered, "input">>();
   constructor(private readonly servers: readonly string[] = []) {}
-  clear() { this.calls.clear(); }
+  clear() {
+    this.active.clear();
+    this.retired.clear();
+  }
+
+  private retire(key: string, { wireName, tool, target }: Remembered) {
+    this.active.delete(key);
+    this.retired.set(key, { wireName, tool, target });
+    if (this.retired.size > MAX_REMEMBERED_CALLS)
+      this.retired.delete(this.retired.keys().next().value!);
+  }
 
   map(
     frame: AcpStreamMessage,
@@ -45,14 +59,19 @@ export class MetaToolCalls {
 
     // Never reuse a normalized live input in replay, or vice versa.
     const key = JSON.stringify([params.sessionId, call.toolCallId, !!coerce]);
-    const previous = this.calls.get(key);
+    const previous = this.active.get(key) ?? this.retired.get(key);
+    const terminal = !permission &&
+      (call.status === "completed" || call.status === "failed" || call.status === "cancelled");
     const wireName = call.name === undefined ? previous?.wireName : call.name;
     const input = record(call.rawInput);
     const wrapped = wireName === WRAPPER;
     // Transport normalizes omitted approval input to null. A newly supplied
     // malformed or unrelated input must never inherit a former target.
-    let saved = call.rawInput == null && previous?.wireName === wireName ? previous : undefined;
-    if (!saved && previous) this.calls.delete(key);
+    let saved: Remembered | undefined = call.rawInput == null && previous?.wireName === wireName ? previous : undefined;
+    if (!saved && previous) {
+      this.active.delete(key);
+      this.retired.delete(key);
+    }
     if (typeof wireName !== "string") return frame;
     const tool = wrapped
       ? saved?.tool ?? (input?.ServerName === "paseo" ? input.ToolName : undefined)
@@ -60,7 +79,10 @@ export class MetaToolCalls {
     if (typeof tool !== "string" || !tool || tool === TOOL_SEARCH) return frame;
     const meta = tool === TOOL_CALL;
     if (!meta && !coerce) return frame;
-    if (!restore(params.sessionId, permission)) return frame;
+    if (!restore(params.sessionId, permission)) {
+      if (terminal && saved) this.retire(key, saved);
+      return frame;
+    }
 
     if (!saved) {
       saved = { wireName, tool };
@@ -71,9 +93,6 @@ export class MetaToolCalls {
           const args = coerce ? coerce(parsed.name, parsed.arguments).arguments : parsed.arguments;
           saved.input = wrapped ? { ServerName: "paseo", ToolName: parsed.name, Arguments: args } : args;
         }
-        // Remember even a malformed meta-call so sparse approvals cannot regain
-        // lasting grants. Legacy history only needs the target for sparse rows.
-        this.calls.set(key, wrapped || coerce ? saved : { wireName, tool, target: saved.target });
       } else {
         // E.g. mcp_paseo_create_agent could also be paseo_create's `agent`.
         if (!wrapped && this.servers.some(server => server !== "paseo" && wireName.startsWith(`mcp_${server}_`)))
@@ -83,8 +102,9 @@ export class MetaToolCalls {
         const result = coerce(tool, args);
         if (!result.changed) return frame;
         saved.input = wrapped ? { ...input, Arguments: result.arguments } : result.arguments;
-        this.calls.set(key, saved);
       }
+      // Remember malformed meta-calls too, so sparse approvals stay restricted.
+      if (!terminal) this.active.set(key, saved);
     }
 
     const next: Args = { ...call };
@@ -95,7 +115,8 @@ export class MetaToolCalls {
         ? call.title.replace(/\btool_call\b/g, () => target)
         : call.title.replaceAll(META_CALL, WIRE_PREFIX + target);
     }
-    if (saved.input) {
+    // Keep legacy history updates sparse; approvals still need the full input.
+    if (saved.input && (wrapped || coerce || permission || input)) {
       if (!meta) next.name = wireName;
       next.rawInput = saved.input;
       if (call.args !== undefined) next.args = saved.input;
@@ -105,6 +126,7 @@ export class MetaToolCalls {
       ? { options: params.options.filter((option) =>
           ["allow_once", "reject_once"].includes(String(record(option)?.kind))) }
       : {};
+    if (terminal) this.retire(key, saved);
     return { ...message, params: { ...params, [field]: next, ...options } } as AcpStreamMessage;
   }
 }

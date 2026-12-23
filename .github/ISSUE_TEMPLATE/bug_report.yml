@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a transport, cancellation, recovery, usage, or plugin bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the issue (sanitized, without secrets or private transcripts).
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Plugin version, Paseo version, agy --version, and OS.
+      placeholder: "better-paseo-antigravity 0.16.0 / Paseo 0.22.0 / agy 1.5.26 / macOS 15.x"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant plugin logs
+      description: Redacted snippets from Paseo Settings -> Plugins -> Logs (remove tokens, paths, or private data).
+      render: text

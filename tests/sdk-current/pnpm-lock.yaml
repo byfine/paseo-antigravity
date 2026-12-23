@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  i18next: '>=26.3.4'
+
 importers:
 
   .:
@@ -67,10 +70,11 @@ packages:
   base64-js@1.5.1:
     resolution: {integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==}
 
-  i18next@26.3.0:
-    resolution: {integrity: sha512-gHSgGpUXVmuqE2El1W61DmxeyeTlFfZgdJRWMo9jScAn5pu7TuTuiccb1zh3E2J9hEBVGJ23+96x0ieBhfuIHA==}
+  i18next@27.2.16:
+    resolution: {integrity: sha512-eSnnyDZknNWxoqasLCZxf6VsDFwIjLKgLExelNWn74t6rR/EgSE1IJB+KulmXCp2x9AGjGhCBEGUXVfg2HkJYw==}
+    engines: {node: '>=22'}
     peerDependencies:
-      typescript: ^5 || ^6
+      typescript: ^5 || ^6 || ^7
     peerDependenciesMeta:
       typescript:
         optional: true
@@ -128,7 +132,7 @@ snapshots:
       '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
       '@getpaseo/client': 0.22.0
       '@getpaseo/protocol': 0.22.0
-      i18next: 26.3.0
+      i18next: 27.2.16
       react: 19.1.0
       use-sync-external-store: 1.6.0(react@19.1.0)
       zod: 4.6.7
@@ -162,7 +166,7 @@ snapshots:
 
   base64-js@1.5.1: {}
 
-  i18next@26.3.0: {}
+  i18next@27.2.16: {}
 
   react@19.1.0: {}
 

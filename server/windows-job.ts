@@ -1,8 +1,12 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  type Stats,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 // Windows has no process groups, and an orphaned grandchild loses its parent link,
 // so tree walks (taskkill /T) miss it. Instead a tiny helper puts itself in a Job
@@ -72,39 +76,151 @@ function compileWithPowerShell(out: string): Promise<void> {
       { env: { ...process.env, PASEO_JOB_SRC: source, PASEO_JOB_OUT: out }, windowsHide: true, timeout: COMPILE_TIMEOUT_MS },
       // Compiler output can carry local paths; only the outcome is reported.
       (error) => error
-        ? reject(failure(error.killed ? `compile timed out after ${COMPILE_TIMEOUT_MS / 1000}s` : `compile failed, exit ${error.code}`))
+        ? reject(failure(error.killed ? `compile timed out after ${COMPILE_TIMEOUT_MS / 1000}s` : "compile failed; check PowerShell Add-Type policy"))
         : resolve(),
     );
   });
 }
 
-/** Compile the helper into `dir` once per source version; later calls reuse it. */
+// Resolve OS-managed aliases only. Never canonicalize the plugin-owned suffix.
+function systemDirectory(get: () => string | undefined) {
+  try {
+    const base = get()?.trim();
+    if (base && isAbsolute(base) && statSync(base).isDirectory()) return realpathSync(base);
+  } catch { /* Try the next system location without exposing paths. */ }
+}
+
+export function helperDirectory(local = process.env.LOCALAPPDATA, home = homedir) {
+  const base = systemDirectory(() => local);
+  if (base) return join(base, "better-paseo-antigravity", "helpers");
+  const profile = systemDirectory(home);
+  if (profile) return join(profile, ".cache", "better-paseo-antigravity", "helpers");
+  const temp = systemDirectory(tmpdir);
+  if (!temp) throw failure("no usable cache directory");
+  return join(temp, "better-paseo-antigravity-helpers");
+}
+
+// Check each component before creating the next one, including Windows junctions.
+function ensureDirectory(dir: string) {
+  const parent = dirname(dir);
+  if (parent !== dir) ensureDirectory(parent);
+  let stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat) {
+    try { mkdirSync(dir, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    stat = lstatSync(dir);
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw failure("unsafe cache directory");
+}
+
+function regular(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1))
+    throw failure("unsafe cache entry");
+  return stat;
+}
+
+function digest(path: string) {
+  const file = regular(path);
+  if (!file || file.size < 2 || file.size > 4 * 1024 * 1024) return;
+  const bytes = readFileSync(path);
+  if (bytes[0] === 0x4d && bytes[1] === 0x5a)
+    return createHash("sha256").update(bytes).digest("hex");
+}
+
+function valid(target: string) {
+  const sidecar = target + ".sha256";
+  const hash = digest(target);
+  return regular(sidecar)?.size === 64 && hash === readFileSync(sidecar, "utf8");
+}
+
+function removeFile(path: string) {
+  if (regular(path)) unlinkSync(path);
+}
+
+// Another daemon may already have reclaimed the stale lock and taken its place.
+function sameLock(path: string, expected: Stats) {
+  const current = lstatSync(path, { throwIfNoEntry: false });
+  return current && !current.isSymbolicLink() && current.isDirectory() &&
+    current.dev === expected.dev && current.ino === expected.ino && current.mtimeMs === expected.mtimeMs;
+}
+
+/** Compile once per source version. Only publish a verified pair, even across daemon processes. */
 export async function compileHelper(
   dir: string,
   deps = { compile: compileWithPowerShell, rename: renameSync },
 ): Promise<string> {
+  dir = resolve(dir);
   const hash = createHash("sha256").update(source).digest("hex").slice(0, 12);
   const target = join(dir, `paseo-antigravity-job-${hash}.exe`);
-  if (existsSync(target)) return target;
-  // Must end in .exe: Add-Type derives the assembly from the file name, and a
-  // non-.exe name yields "not a valid application for this OS platform".
-  const partial = join(dir, `paseo-antigravity-job-${hash}-${process.pid}-${Date.now()}.exe`);
+  const lock = target + ".lock";
+  // Add-Type derives the assembly type from the .exe extension.
+  const partial = join(dir, `paseo-antigravity-job-${randomUUID()}.exe`);
+  const checksum = partial + ".sha256";
   try {
-    await deps.compile(partial);
-    if (!existsSync(partial)) throw failure("compile produced no output");
-    try {
-      deps.rename(partial, target);
-    } catch (error) {
-      // Only a concurrent compile that already published the target is benign.
-      if (!existsSync(target)) throw failure(`publish failed, ${(error as NodeJS.ErrnoException).code ?? "unknown error"}`);
+    ensureDirectory(dir);
+    if (valid(target)) return target;
+    const deadline = Date.now() + COMPILE_TIMEOUT_MS;
+    for (;;) {
+      try { mkdirSync(lock); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() >= deadline)
+          throw failure("cache lock unavailable");
+        const held = lstatSync(lock, { throwIfNoEntry: false });
+        if (!held) continue;
+        if (held.isSymbolicLink() || !held.isDirectory()) throw failure("unsafe cache lock");
+        if (Date.now() - held.mtimeMs > COMPILE_TIMEOUT_MS + 10_000) {
+          try {
+            if (sameLock(lock, held)) rmdirSync(lock); // Empty directories only.
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw failure("cache lock unavailable");
+          }
+          continue;
+        }
+        await sleep(50);
+        ensureDirectory(dir);
+        if (valid(target)) return target;
+      }
     }
-    return target;
-  } finally {
+    const owned = lstatSync(lock);
+    if (owned.isSymbolicLink() || !owned.isDirectory()) throw failure("unsafe cache lock");
     try {
-      rmSync(partial, { force: true });
-    } catch {
-      /* best-effort cleanup of locked partial output */
+      if (valid(target)) return target;
+      removeFile(target);
+      removeFile(target + ".sha256");
+      await deps.compile(partial);
+      ensureDirectory(dir);
+      if (!sameLock(lock, owned)) throw failure("cache lock changed");
+      const sum = digest(partial);
+      if (!sum) throw failure("compile produced no valid executable");
+      if (valid(target)) return target;
+      try {
+        deps.rename(partial, target);
+        if (digest(target) !== sum) throw failure("published executable mismatch");
+        writeFileSync(checksum, sum, { flag: "wx", mode: 0o600 });
+        regular(target + ".sha256");
+        deps.rename(checksum, target + ".sha256");
+      } catch (error) {
+        if (error instanceof WindowsHelperError) throw error;
+        if (!valid(target)) {
+          const code = (error as NodeJS.ErrnoException).code;
+          throw failure(`publish failed, ${code === "EACCES" || code === "EPERM" ? code : "unknown error"}`);
+        }
+      }
+      if (!valid(target)) throw failure("published checksum mismatch");
+      return target;
+    } finally {
+      try {
+        ensureDirectory(dir);
+        try {
+          removeFile(partial);
+          removeFile(checksum);
+        } finally { if (sameLock(lock, owned)) rmdirSync(lock); }
+      } catch { /* Best effort only; never follow a replaced path. */ }
     }
+  } catch (error) {
+    if (error instanceof WindowsHelperError) throw error;
+    throw failure("cache access or compile failed");
   }
 }
 
@@ -116,13 +232,13 @@ let preparing: Promise<string> | undefined;
  * windowsJobLaunch so a slow compile never blocks the plugin event loop.
  */
 export function prepareWindowsHelper(): Promise<string> {
-  if (ready && existsSync(ready)) return Promise.resolve(ready);
-  return (preparing ??= compileHelper(tmpdir()).then(
+  return (preparing ??= compileHelper(helperDirectory()).then(
     (path) => {
       preparing = undefined;
       return (ready = path);
     },
     (error) => {
+      ready = undefined;
       preparing = undefined; // a later launch retries instead of caching the failure
       throw error;
     },
@@ -135,11 +251,42 @@ export function quoteWindowsArg(arg: string): string {
   return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
+// Like Rust std's batch quoting: cmd parses the line before a trusted shim
+// forwards %* to the CRT. Keep metacharacters inside quotes on both passes,
+// double literal quotes and trailing backslashes. With extensions
+// enabled, an empty CD substring prevents adjacent % signs forming a variable.
+function batchArg(arg: string) {
+  // A backslash immediately before a quote is ambiguous after cmd forwards %*.
+  if (/\\"/.test(arg)) throw failure("unsupported backslash before quote in batch argument");
+  const quoted = arg.replaceAll('"', '""').replace(/(\\+)$/, "$1$1");
+  return '"' + quoted.replaceAll("%", "%%cd:~,%") + '"';
+}
+
+export function windowsCommandLine(command: string, args: readonly string[], comSpec = process.env.ComSpec) {
+  const batch = /\.(?:cmd|bat)$/i.test(command);
+  if (/[\r\n\0]/.test(command) || args.some(arg => (batch ? /[\r\n\0]/ : /\0/).test(arg)))
+    throw failure("invalid command or argument");
+  if (!batch) return [command, ...args].map(quoteWindowsArg).join(" ");
+  const shell = comSpec?.trim();
+  const cmd = shell && win32.isAbsolute(shell) && !/["\r\n\0]/.test(shell) ? shell : "cmd.exe";
+  if (command.includes('"')) throw failure("invalid batch path");
+  const line = quoteWindowsArg(cmd) + ' /e:on /v:off /d /s /c "' + [command, ...args].map(batchArg).join(" ") + '"';
+  if (line.length > 8191) throw failure("batch command too long");
+  return line;
+}
+
 export function windowsJobLaunch(command: string, args: readonly string[]) {
   if (!ready) throw failure("not prepared; await prepareWindowsHelper() first");
+  // The prepared path may have been replaced between asynchronous preparation and spawn.
+  try {
+    ensureDirectory(dirname(ready));
+    if (!valid(ready)) throw failure("cache changed");
+  } catch {
+    throw failure("cache changed before launch");
+  }
   return {
     command: ready,
     args: [] as string[],
-    env: { PASEO_JOB_CMDLINE: [command, ...args].map(quoteWindowsArg).join(" ") },
+    env: { PASEO_JOB_CMDLINE: windowsCommandLine(command, args) },
   };
 }

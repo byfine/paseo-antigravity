@@ -89,6 +89,7 @@ interface Session {
   replay: boolean;
   retiredTools: Set<string>;
   messages: Map<string, Turn | "retired">;
+  turnMessages: string[];
   background: BackgroundTasks;
 }
 export type WatchResult = { failure?: string; stall?: string; blockedTurn?: string };
@@ -340,7 +341,7 @@ export class Watch {
       for (const [id, tool] of s.tools)
         if (tool.hidden && (!tool.turn || tool.turn === t || s.cancelTools.has(id))) this.retireTool(s, id);
     }
-    for (const session of this.sessions.values()) session.turnRows.clear();
+    for (const session of this.sessions.values()) this.retireTurnRows(session);
     if (normalized === "completed" && t.nativeSessionId && t.stopReason === "end_turn" &&
         t.errorCode === undefined && !t.canceled && !t.stopTokens.size && !t.replaced)
       s?.background.endTurn(turnId);
@@ -362,7 +363,7 @@ export class Watch {
     // Automatic cancellation alone cannot discharge its canceled scope.
     for (const s of this.sessions.values()) {
       s.background.startTurn(turnId);
-      s.turnRows.clear();
+      this.retireTurnRows(s);
     }
     this.blocked = { compacting: false, reported: false };
     this.activity.start(turnId, now);
@@ -388,16 +389,25 @@ export class Watch {
         replay: false,
         retiredTools: new Set(),
         messages: new Map(),
+        turnMessages: [],
         background: new BackgroundTasks(),
       };
       this.sessions.set(id, s);
     }
     return s;
   }
+  private retireTurnRows(s: Session) {
+    s.turnRows.clear();
+    // Visit only this turn's IDs, not the accumulated echo guard.
+    for (const key of s.turnMessages) s.messages.set(key, "retired");
+    s.turnMessages.length = 0;
+  }
   private rememberMessage(s: Session, key: string, owner: Turn | "retired") {
     // Retain distinct message keys for the transport lifetime (like SDK message
     // tracking) without storing payloads; evicting would misclassify old echoes.
-    if (!s.messages.has(key)) s.messages.set(key, owner);
+    if (s.messages.has(key)) return;
+    s.messages.set(key, owner);
+    if (owner !== "retired") s.turnMessages.push(key);
   }
   private retireTool(s: Session, id: string) {
     s.tools.delete(id);

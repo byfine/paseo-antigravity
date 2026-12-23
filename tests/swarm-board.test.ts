@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -7,7 +7,7 @@ import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { SwarmWatchEvent } from "../shared/swarm";
 import { swarmWatch } from "../shared/swarm";
 import { SessionRegistry } from "../server/session-registry";
-import { MAX_BOARD_POSTS, readSwarmBoardState } from "../server/swarm-state";
+import { MAX_BOARD_POSTS, readSwarmBoardState, type SwarmStateCache } from "../server/swarm-state";
 import {
   createSwarmWatchHandler,
   decodeNativeSessionId,
@@ -371,6 +371,126 @@ const snapshot = {
   members: [], board: [], subagents: [], totalBoardCount: 0, boardTruncated: false, updatedAt: "now",
 };
 
+test("disabled board sleeps without a timer, idle polls back off and registry or settings wake immediately", async t => {
+  const registry = new SessionRegistry();
+  const register = (id: string) => registry.register("live", { providerId, nativeSessionId: id, cwd: "/", appDataDir: "/dir" });
+  register("first");
+  const controller = new AbortController();
+  const events: SwarmWatchEvent[] = [];
+  let enabled = false, checks = 0, wake!: () => void;
+  const reads: string[] = [];
+  let state: Awaited<ReturnType<typeof readSwarmBoardState>> = null;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const handler = createSwarmWatchHandler({
+    registry, isEnabled: () => { checks++; return enabled; },
+    onEnabledChange: callback => { wake = callback; return () => {}; },
+    pollIntervalMs: 10, idlePollMaxMs: 35,
+    readState: async (_, id) => { reads.push(id); return state; },
+  });
+  const running = handler({ agentId: "a" }, fakeContext(async () =>
+    ({ provider: providerId, runtimeInfo: { sessionId: "live" } }), events, controller.signal));
+  t.after(async () => { controller.abort(); await running; });
+  const advance = async (ms: number, expected?: number) => {
+    const count = timers.mock.callCount();
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(timers.mock.callCount(), count + Number(expected !== undefined));
+    if (expected !== undefined) assert.equal(timers.mock.calls.at(-1)?.arguments[1], expected);
+  };
+  await advance(0);
+  assert.deepEqual(events, [{ status: "disabled" }]);
+  const initial = checks;
+  await advance(10000);
+  assert.equal(checks, initial);
+  enabled = true;
+  wake();
+  await advance(0, 10);
+  await advance(10, 20);
+  await advance(20, 35);
+  assert.deepEqual(events.at(-1), { status: "inactive" });
+  state = snapshot;
+  await advance(35, 10);
+  await advance(10, 20);
+  await advance(20, 35);
+  await advance(35, 35);
+  register("second");
+  await advance(0, 10);
+  assert.equal(reads.at(-1), "second");
+  state = { ...snapshot, members: [{ name: "a", phase: "working", conversationId: "child", killed: false }] };
+  await advance(10, 10);
+  await advance(10, 10);
+  state = { ...snapshot, subagents: [{ conversationId: "child", status: "running" }] };
+  await advance(10, 10);
+  await advance(10, 10);
+  state = snapshot;
+  await advance(10, 10);
+  await advance(10, 20);
+  enabled = false;
+  wake();
+  await advance(0);
+  assert.deepEqual(events.at(-1), { status: "disabled" });
+  const final = checks;
+  await advance(10000);
+  assert.equal(checks, final);
+});
+
+test("a failed disabled push retries before sleeping without a timer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const registry = new SessionRegistry();
+  registry.register("live", { providerId, nativeSessionId: "n", cwd: "/", appDataDir: "/dir" });
+  const events: SwarmWatchEvent[] = [];
+  const controller = new AbortController();
+  const context = fakeContext(async () => ({ provider: providerId, runtimeInfo: { sessionId: "live" } }), events, controller.signal);
+  let enabled = true, attempts = 0, wake!: () => void;
+  const handler = createSwarmWatchHandler({
+    registry, isEnabled: () => enabled, pollIntervalMs: 10, readState: async () => snapshot,
+    onEnabledChange: listener => { wake = listener; return () => {}; },
+  });
+  const running = handler({ agentId: "a" }, { ...context, push: async event => {
+    if (event.status === "disabled" && ++attempts === 1) throw new Error("temporary failure");
+    events.push(event);
+  } });
+  t.after(async () => { controller.abort(); await running; });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  await flush();
+  assert.equal(events.at(-1)?.status, "active");
+  enabled = false;
+  wake();
+  await flush();
+  assert.equal(attempts, 1);
+  assert.equal(events.at(-1)?.status, "active");
+  const count = timers.mock.callCount();
+  t.mock.timers.tick(10);
+  await flush();
+  assert.equal(attempts, 2);
+  assert.deepEqual(events.map(event => event.status), ["active", "disabled"]);
+  t.mock.timers.tick(10000);
+  await flush();
+  assert.equal(timers.mock.callCount(), count);
+  assert.equal(attempts, 2);
+});
+
+test("without a settings listener disabled polling backs off to the configured limit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const controller = new AbortController();
+  const events: SwarmWatchEvent[] = [];
+  const handler = createSwarmWatchHandler({
+    registry: new SessionRegistry(), isEnabled: () => false, pollIntervalMs: 10, idlePollMaxMs: 25,
+  });
+  const running = handler({ agentId: "a" }, fakeContext(async () => null, events, controller.signal));
+  for (const ms of [0, 10, 20, 25]) {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  controller.abort();
+  await running;
+  assert.deepEqual(timers.mock.calls.map(call => call.arguments[1]), [10, 20, 25, 25]);
+  assert.deepEqual(events, [{ status: "disabled" }]);
+});
+
 for (const stage of ["refresh", "readState"]) {
   test(`switching off during ${stage} publishes disabled without further activity`, async () => {
     const registry = new SessionRegistry();
@@ -414,7 +534,10 @@ for (const stage of ["refresh", "read"]) {
     const blocked = new Promise<void>(resolve => { release = resolve; });
     let waiting = false;
     let oldSignal: AbortSignal | undefined;
-    let freshCache: unknown;
+    const child = { path: "/child", size: 1, mtimeMs: 1, ctimeMs: 1, ino: 1, settled: false };
+    let committed: SwarmStateCache["children"];
+    const newCacheKeys: string[][] = [];
+    let lateWrite = false;
     let refreshes = 0;
     const ids: string[] = [];
     const handler = createSwarmWatchHandler({
@@ -425,14 +548,21 @@ for (const stage of ["refresh", "read"]) {
         if (id === "old") {
           oldSignal = options!.signal;
           if (ids.length === 1) {
-            Object.assign(options!.cache!, { old: true });
+            committed = new Map([["old", child]]);
+            options!.cache!.children = committed;
             return snapshot;
           }
           waiting = true;
           await blocked;
+          // A stale reader ignores abort and mutates its staged Map in place.
+          options!.cache!.children!.clear();
+          options!.cache!.children!.set("stale", child);
+          lateWrite = true;
           return { ...snapshot, title: "STALE" };
         }
-        freshCache ??= options!.cache;
+        const cache = options!.cache!;
+        newCacheKeys.push([...(cache.children?.keys() ?? [])]);
+        cache.children ??= new Map([["new", child]]);
         return snapshot;
       },
     });
@@ -456,11 +586,17 @@ for (const stage of ["refresh", "read"]) {
     // No need to wait for an uncooperative reader/host to finish first.
     await waitFor(() => ids.includes("new"));
     release();
-    await sleep(30);
+    if (stage === "read") {
+      await waitFor(() => lateWrite);
+      assert.deepEqual([...committed!.keys()], ["old"]);
+    }
+    const readsBefore = newCacheKeys.length;
+    await waitFor(() => newCacheKeys.length > readsBefore);
     controller.abort();
     await running;
     assert.equal(unsubscribed, true);
-    assert.deepEqual(freshCache, {});
+    assert.deepEqual(newCacheKeys[0], []);
+    assert.deepEqual(newCacheKeys.at(-1), ["new"]);
     if (stage === "refresh") assert.ok(!ids.includes("old"));
     assert.deepEqual(events, Array(stage === "read" ? 2 : 1).fill({ status: "active", snapshot }));
   });
@@ -1171,4 +1307,210 @@ test("createSwarmWatchHandler refreshes target periodically, survives transient 
     controller.abort();
     await done;
   }
+});
+
+function invocationLog(id: string) {
+  return [
+    JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: {} }] }),
+    JSON.stringify({ type: "GENERIC", content: `Created the following subagent:\n${JSON.stringify({ conversationId: id })}` }),
+  ].join("\n") + "\n";
+}
+
+test("same-size transcript replacement with restored mtime invalidates the cached scan", async () => {
+  const file = transcriptPath(TMP_ROOT, "replaced");
+  const options = { cache: {}, strict: true };
+  const read = () => readSwarmBoardState(TMP_ROOT, "replaced", options);
+  const fixed = new Date("2026-01-01T00:00:00Z");
+  await writeFileEnsured(file, invocationLog("old"));
+  await utimes(file, fixed, fixed);
+  const before = await stat(file);
+  assert.equal((await read())?.subagents[0]?.conversationId, "old");
+
+  await writeFile(file + ".next", invocationLog("new"));
+  await utimes(file + ".next", fixed, fixed);
+  await rename(file + ".next", file);
+  const after = await stat(file);
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeMs, before.mtimeMs);
+  assert.ok(after.ino !== before.ino || after.ctimeMs !== before.ctimeMs);
+  assert.equal((await read())?.subagents[0]?.conversationId, "new");
+});
+
+test("a cached transcript still rejects a symlink to the original file", {
+  skip: process.platform === "win32" && "symlink privilege required",
+}, async () => {
+  const file = transcriptPath(TMP_ROOT, "linked");
+  await writeFileEnsured(file, invocationLog("sub"));
+  const cache: SwarmStateCache = {};
+  const read = () => readSwarmBoardState(TMP_ROOT, "linked", { cache, strict: true });
+  assert.equal((await read())?.subagents[0]?.conversationId, "sub");
+  const cached = cache.transcript;
+  assert.ok(cached);
+  await read();
+  assert.equal(cache.transcript, cached);
+  await rename(file, file + ".original");
+  await symlink(file + ".original", file);
+  await assert.rejects(read(), /Invalid activity file/);
+});
+
+test("readSwarmBoardState caches root and child transcripts per subscription without mutating cached entries", async () => {
+  const appDataDir = path.join(TMP_ROOT, "transcript-cache-app");
+  const sessionId = "tx-cache";
+  const oldDate = new Date(Date.now() - 2500);
+  const membersFile = swarmPath(appDataDir, sessionId, "members.json");
+  const rootTranscript = transcriptPath(appDataDir, sessionId);
+  const childTranscript = transcriptPath(appDataDir, "tx-sub");
+
+  await writeFileEnsured(
+    membersFile,
+    JSON.stringify({
+      title: "Tx Cache Swarm",
+      members: { a: { conversation_id: "worker-a", phase: "working", killed: false } },
+    }),
+  );
+  await writeFileEnsured(
+    childTranscript,
+    JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "done" }) + "\n",
+  );
+  await utimes(childTranscript, oldDate, oldDate);
+  await writeFileEnsured(
+    rootTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: '"Sub"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        content: 'Created the following subagent:\n{"conversationId":"tx-sub"}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=tx-sub content=done\n</SYSTEM_MESSAGE>",
+      }),
+    ].join("\n") + "\n",
+  );
+  await utimes(rootTranscript, oldDate, oldDate);
+
+  const cache: SwarmStateCache = {};
+  const first = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.ok(first);
+  assert.equal(first.subagents.length, 1);
+  assert.equal(first.subagents[0]?.status, "idle");
+  // Cached raw entry must stay unmutated ("running") while returned clone is settled ("idle").
+  assert.equal(cache.transcript?.entries[0]?.status, "running");
+  assert.equal(cache.children?.get("tx-sub")?.settled, true);
+
+  // Repeated read hits both root and child transcript caches cleanly.
+  const cachedTranscriptRef = cache.transcript;
+  const cachedChild = cache.children?.get("tx-sub");
+  const second = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.deepEqual(second, first);
+  assert.equal(cache.transcript, cachedTranscriptRef);
+  assert.equal(cache.children?.get("tx-sub"), cachedChild);
+
+  // Adding tx-sub to members.json excludes it without modifying cached root transcript.
+  await writeFileEnsured(
+    membersFile,
+    JSON.stringify({
+      title: "Tx Cache Swarm",
+      members: {
+        a: { conversation_id: "worker-a", phase: "working", killed: false },
+        b: { conversation_id: "tx-sub", phase: "waiting", killed: false },
+      },
+    }),
+  );
+  const excluded = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.ok(excluded);
+  assert.deepEqual(excluded.subagents, []);
+  assert.equal(cache.transcript, cachedTranscriptRef);
+
+  await writeFile(membersFile, JSON.stringify({ title: "Tx Cache Swarm", members: {} }));
+  const restored = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.deepEqual(restored?.subagents, first.subagents);
+  assert.equal(cache.transcript, cachedTranscriptRef);
+  assert.equal(cache.children?.get("tx-sub"), cachedChild);
+
+  // Deleting root transcript clears both transcript and child caches cleanly.
+  await rm(rootTranscript, { force: true });
+  const afterDelete = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.ok(afterDelete);
+  assert.deepEqual(afterDelete.subagents, []);
+  assert.equal(cache.transcript, undefined);
+  assert.equal(cache.children?.size, 0);
+});
+
+test("readSwarmBoardState invalidates and prunes child transcript cache when child changes or disappears", async () => {
+  const { utimes } = await import("node:fs/promises");
+  const appDataDir = path.join(TMP_ROOT, "child-cache-app");
+  const sessionId = "child-cache";
+  const oldDate = new Date(Date.now() - 2500);
+  const rootTranscript = transcriptPath(appDataDir, sessionId);
+  const childTranscript = transcriptPath(appDataDir, "c-1");
+
+  await writeFileEnsured(
+    childTranscript,
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 5"' } }],
+    }) + "\n",
+  );
+  await utimes(childTranscript, oldDate, oldDate);
+  await writeFileEnsured(
+    rootTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: '"Runner"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        content: 'Created the following subagent:\n{"conversationId":"c-1"}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=c-1 content=progress\n</SYSTEM_MESSAGE>",
+      }),
+    ].join("\n") + "\n",
+  );
+  await utimes(rootTranscript, oldDate, oldDate);
+
+  const cache: SwarmStateCache = {};
+  const busy = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.equal(busy?.subagents[0]?.status, "running");
+  assert.equal(cache.children?.get("c-1")?.settled, false);
+
+  // Stale child entry for an ID no longer in receivedReply is pruned.
+  cache.children?.set("stale-id", {
+    path: "/stale",
+    size: 1,
+    mtimeMs: 1,
+    ctimeMs: 1,
+    ino: 1,
+    settled: true,
+  });
+  await writeFileEnsured(
+    childTranscript,
+    JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "finished now" }) + "\n",
+  );
+  const settled = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.equal(settled?.subagents[0]?.status, "idle");
+  assert.equal(cache.children?.has("stale-id"), false);
+  assert.equal(cache.children?.get("c-1")?.settled, true);
+
+  // Missing child transcript clears its cache entry and defaults to settled/idle.
+  await rm(childTranscript, { force: true });
+  const missing = await readSwarmBoardState(appDataDir, sessionId, { cache });
+  assert.equal(missing?.subagents[0]?.status, "idle");
+  assert.equal(cache.children?.has("c-1"), false);
 });

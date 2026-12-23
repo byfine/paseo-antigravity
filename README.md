@@ -1,5 +1,13 @@
 # Better Paseo Antigravity
 
+[![CI](https://github.com/robbin/paseo-antigravity/actions/workflows/ci.yml/badge.svg)](https://github.com/robbin/paseo-antigravity/actions/workflows/ci.yml)
+[![Windows CI](https://github.com/robbin/paseo-antigravity/actions/workflows/windows.yml/badge.svg)](https://github.com/robbin/paseo-antigravity/actions/workflows/windows.yml)
+[![Release](https://img.shields.io/github/v/release/robbin/paseo-antigravity)](https://github.com/robbin/paseo-antigravity/releases)
+[![License](https://img.shields.io/github/license/robbin/paseo-antigravity)](./LICENSE)
+[![Paseo](https://img.shields.io/badge/Paseo-%3E%3D0.17.3-0f766e)](https://paseo.sh/plugins/robbin/better-paseo-antigravity)
+
+English | [中文介绍 (OVERVIEW.zh-CN.md)](./OVERVIEW.zh-CN.md)
+
 A stability-first [Paseo](https://paseo.sh) plugin providing a hardened ACP provider and plan-quota usage source (`better-paseo-antigravity`) for Google's official Antigravity CLI (`agy acp` / `agy -p /usage`).
 
 ## Built for Long-Session Reliability
@@ -21,6 +29,40 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 ![Guarded SSE stall auto-recovery in Paseo](./assets/sse-stall-recovery.png)
 
 *Live timeline view when guarded SSE stall recovery cancels a stalled upstream stream and resumes cleanly.*
+
+## Requirements
+
+- **OS**: macOS, Linux or Windows (Windows uses a Job Object helper compiled once with the built-in PowerShell `Add-Type`)
+- **Paseo**: `>=0.17.3`
+- **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
+
+On Windows the daemon needs permission to compile and run the helper in its user cache and assign a Job Object. AppLocker, WDAC or PowerShell Constrained Language Mode may block this; startup fails closed rather than running without process cleanup. Use only trusted `.cmd`/`.bat` shims that forward `%*` directly without re-evaluation or delayed expansion. Batch shims reject arguments containing a backslash immediately before a double quote. Prefer the official `agy.exe`.
+
+## Installation
+
+Make sure plugins are enabled on your Paseo daemon (**Settings → Plugins → Enable plugins**).
+
+### Via Paseo App (Settings)
+
+1. Open Paseo and go to **Settings → Plugins → Plugin source**.
+2. Paste the repository URL or Git shorthand:
+   - `https://github.com/robbin/paseo-antigravity`
+   - or `git:robbin/paseo-antigravity`
+3. Click **Install plugin**.
+
+### Via Paseo CLI
+
+```bash
+paseo plugin install git:robbin/paseo-antigravity
+```
+
+To update later:
+
+```bash
+paseo plugin update better-paseo-antigravity
+```
+
+### Failure Modes & Handling
 
 | Failure mode | How Better Paseo Antigravity handles it |
 | --- | --- |
@@ -97,36 +139,6 @@ If recovery is blocked or exhausted: note the time and last activity, press Stop
 
 Background guards have two scopes. Ordinary non-daemon background `run_command`, `invoke_subagent` and one-shot `schedule` protect the current turn. Only after native `end_turn` and normal SDK completion without cancellation/replacement does the next user turn clear them. Field evidence from `agy 1.5.18` shows such jobs can finish by independent system callback without a same-call numeric exit update. Live `IsDaemon === true` or periodic `schedule` with nonempty `CronExpression` keep transport-scoped protection until an explicit same-call numeric exit/terminal update or transport closure. History replay never creates background guards, including from old daemon/cron records; restored jobs need new live evidence. Abnormal endings do not discharge turn scopes. Unknown background work cannot be proven absent through ACP, and manual intervention may still be necessary. Fully silent thinking beyond the threshold is also indistinguishable from a stall when all gates pass. See [the design and SDK contract notes](./docs/sse-stall-recovery.md). A source change does not update the plugin already loaded in the daemon.
 
-## Requirements
-
-- **OS**: macOS, Linux or Windows (Windows uses a Job Object helper compiled once with the built-in PowerShell `Add-Type`)
-- **Paseo**: `>=0.17.3`
-- **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
-
-## Installation
-
-Make sure plugins are enabled on your Paseo daemon (**Settings → Plugins → Enable plugins**).
-
-### Via Paseo App (Settings)
-
-1. Open Paseo and go to **Settings → Plugins → Plugin source**.
-2. Paste the repository URL or Git shorthand:
-   - `https://github.com/robbin/paseo-antigravity`
-   - or `git:robbin/paseo-antigravity`
-3. Click **Install plugin**.
-
-### Via Paseo CLI
-
-```bash
-paseo plugin install git:robbin/paseo-antigravity
-```
-
-To update later:
-
-```bash
-paseo plugin update better-paseo-antigravity
-```
-
 ## Usage
 
 1. Create a new agent in Paseo and select **Better Paseo Antigravity** as the provider.
@@ -140,6 +152,7 @@ paseo plugin update better-paseo-antigravity
    - **Apply parameters**: Changes are stored per daemon host and apply immediately to active and new sessions without reloading the plugin, with explicit **Save changes**, **Reset defaults (300s / 3)**, and cross-client conflict reload.
    - **Proxy the injected Paseo MCP tools** (default: **Off**): Helps when older `agy` versions drop large tools or when native lazy loading on `agy >= 1.5.26` leads to object or array arguments being sent as JSON strings. See [Paseo MCP Lazy Proxy](#paseo-mcp-lazy-proxy-opt-in).
    - **Directly listed tools**: Shown when the proxy is enabled. Tool names separated by commas or spaces (up to 32) that stay listed under their own names; the default is eight Paseo orchestration tools. Tools contributed by other plugins are never assumed, so add them here yourself. Applies to sessions created or reconnected afterwards; an open session keeps its tool list.
+   - **Watch local swarm and teamwork activity** (`local-activity`, default: **Off**): Enables [read-only monitoring](#local-activity-monitor-opt-in) of this plugin's local sessions and their native children. Changes apply immediately. Wrapped and remote sessions are excluded.
 
 ## Optional custom providers
 
@@ -171,7 +184,7 @@ Merge entries like these into your existing configuration (use your own absolute
 
 Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. A renamed ID is a new provider identity.
 
-All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, `usage-quota`, and `local-activity` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 
 The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Each provider owns a separate usage source and launch cache. Global discovery queries only the main provider. Custom providers report quota when Paseo supplies their session launch, never falling back to the main account when it is absent. The same login may appear and be queried separately under different providers. The custom ACP data-directory guard applies to each source. If a wrapper cannot serve usage, the shared Plan quota toggle disables queries for all entries.
 
@@ -243,32 +256,28 @@ Costs and limits:
 - Off by default in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). The daemon reads only `transcript.jsonl` and `.system_generated/swarm/` for this plugin's own local sessions and their native children. It never writes these files, disables native subagents or reroutes their work. Wrapped and remote sessions are excluded. Persisted sessions require a known directory for the registered provider; the plugin does not guess a default account.
 - On hosts with `session.subsession`, `invoke_subagent` and Swarm workers appear as native children with worktree directories and redacted `define_subagent.SystemPrompt`. The Swarm Board agent panel shows current members, tasks, subagents and recent posts via `antigravity.swarm.watch`. Unlike the redacted ACP tool cards, this view can show actual board messages. The optional composer pill previews activity; opening the panel requires host layout support.
 - Turning the switch off stops collection and closes observed children. Re-enabling reads current state and establishes fresh transcript offsets at EOF. It does not replay missed transcript entries. The current board can still contain older posts, and previously published timeline items are not erased.
+- Unchanged idle workers and board snapshots back off to a 3-second polling interval. Tool and turn events reset worker polling; settings and session registration changes wake the board. With settings notifications, a disabled board waits without polling.
 - The composer pill skips subscribing on tabs owned by other providers (via feature-detected `useAgent`) and shares a single subscription with its popover; the server backs off foreign providers (`10s`) and refreshes cached targets periodically (`5s`).
 
 ## Development
 
-```bash
-pnpm install
-pnpm typecheck
-pnpm test
-```
-
-The baseline suite uses SDK `0.17.3`. Run the separate question-card suite against pinned SDK `0.22.0` with a local mock ACP CLI (no account or model calls):
+Use Node.js 24 and the pnpm version pinned in `package.json`. Install both SDK trees, then run the offline checks:
 
 ```bash
+pnpm install --frozen-lockfile
 pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts
-pnpm test:questions
-pnpm test:current
+pnpm check
+pnpm check:release
+git diff --check
 ```
 
-To run either suite with Node's built-in coverage thresholds (`95%` lines, `90%` branches, `92%` functions across `server/**/*.ts`, `shared/**/*.ts`, and `client/messages.ts`):
+`pnpm check` runs `pnpm typecheck` (server and client against both SDKs), `pnpm test:coverage` (baseline SDK `0.17.3`) and `pnpm test:coverage:current` (pinned SDK `0.22.0`). For faster iteration, run `pnpm test`, `pnpm test:questions` or `pnpm test:current` without coverage. These suites use a local mock ACP CLI, not a live account or model.
 
-```bash
-pnpm test:coverage
-pnpm test:coverage:current
-```
+Both coverage runs cover all production sources: both entry points and the TypeScript files under `client/`, `server/` and `shared/`. Node enforces overall minimums of 95% lines, 90% branches and 92% functions. Each file must appear exactly once and reach 80% line coverage, except `server/windows-job.ts` on non-Windows hosts (70%).
 
-The isolated dependency tree avoids incompatible SDK peer versions. Its test-only module hook injects the newer public SDK into the actual plugin provider, as the host does; baseline dependencies are unchanged. `test:questions` runs question-card and Stop pressure scenarios; `test:current` runs the full regression suite plus question integrations against `0.22.0`. Newer SDKs strip unknown input fields, so the pressure suite uses a genuinely invalid known field there while retaining the baseline's rejection/rollback case. See `VALIDATION.md` for results and the Stop delivery fix found during review.
+`pnpm check:release` checks release metadata, SDK pins, the first release heading in `VALIDATION.md` and required files. Use `pnpm check:release --tag vX.Y.Z` to also compare a proposed tag with the package version. The check is read-only and does not create a tag.
+
+The isolated dependency tree avoids incompatible SDK peer versions. Its test-only module hook redirects both server and client SDK imports to the newer public SDK; baseline dependencies are unchanged. `test:questions` runs question-card and Stop pressure scenarios; `test:current` runs the full regression suite plus question integrations against `0.22.0`. Newer SDKs strip unknown input fields, so the pressure suite uses a genuinely invalid known field there while retaining the baseline's rejection/rollback case. See `VALIDATION.md` for results and the Stop delivery fix found during review.
 
 MCP tool presentation follows upstream Paseo #12492: qualified calls and native `call_mcp_tool` wrappers carry optional `{ server, tool }` identity, and wrappers show their actual arguments rather than a shell card. The plugin does not check the host version or import newer-only SDK exports. Paseo `>=0.20.3` carries the identity through timeline rows and approvals; older hosts keep their existing approval behavior. Unknown or ambiguous qualified names are not assigned an identity. This changes presentation only, not tool execution, approval policy, or the minimum supported Paseo version.
 
@@ -288,4 +297,4 @@ pnpm test:live:mcp-proxy --confirm-live [--mode full-access|auto] [--only off|on
 
 ## License
 
-Portions derived from Paseo's ACP provider patterns remain under the Apache License 2.0 (see [LICENSE-Paseo](./LICENSE-Paseo)).
+This repository is licensed under the [Apache License 2.0](./LICENSE). Portions derived from Paseo's ACP provider patterns retain their upstream Apache-2.0 attribution in [LICENSE-Paseo](./LICENSE-Paseo).

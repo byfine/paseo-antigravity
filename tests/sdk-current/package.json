@@ -1,7 +1,13 @@
 {
   "name": "antigravity-question-sdk-tests",
   "private": true,
+  "packageManager": "pnpm@10.33.2",
   "type": "module",
+  "pnpm": {
+    "overrides": {
+      "i18next": ">=26.3.4"
+    }
+  },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.0",
     "@getpaseo/client": "0.22.0",

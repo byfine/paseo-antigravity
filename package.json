@@ -1,15 +1,22 @@
 {
   "name": "better-paseo-antigravity",
   "private": true,
-  "version": "0.15.0",
+  "version": "0.16.1",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@10.33.2",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "check": "pnpm typecheck && pnpm test:coverage && pnpm test:coverage:current",
+    "check:release": "node scripts/check-release.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.sdk-current.json --noEmit && tsc -p tsconfig.client.sdk-current.json --noEmit",
     "test": "node --import tsx --import ./tests/windows-helper.setup.ts --test tests/*.test.ts",
-    "test:coverage": "node --import tsx --import ./tests/windows-helper.setup.ts --test --experimental-test-coverage --test-coverage-include=\"server/**/*.ts\" --test-coverage-include=\"shared/**/*.ts\" --test-coverage-include=\"client/messages.ts\" --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=92 tests/*.test.ts",
+    "test:coverage": "node --import tsx --import ./tests/windows-helper.setup.ts --test --experimental-test-coverage --test-reporter=./scripts/coverage-reporter.mjs --test-coverage-include=\"index.server.ts\" --test-coverage-include=\"index.client.tsx\" --test-coverage-include=\"client/**/*.tsx\" --test-coverage-include=\"server/**/*.ts\" --test-coverage-include=\"shared/**/*.ts\" --test-coverage-include=\"client/**/*.ts\" --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=92 tests/*.test.ts",
     "test:questions": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test tests/elicitation*.integration.ts tests/stop-pressure.test.ts",
     "test:current": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test tests/*.test.ts tests/elicitation*.integration.ts tests/sdk-current/*.integration.ts",
-    "test:coverage:current": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test --experimental-test-coverage --test-coverage-include=\"server/**/*.ts\" --test-coverage-include=\"shared/**/*.ts\" --test-coverage-include=\"client/messages.ts\" --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=92 tests/*.test.ts tests/elicitation*.integration.ts tests/sdk-current/*.integration.ts",
+    "test:coverage:current": "node --import tsx --import ./tests/sdk-current/register.ts --import ./tests/windows-helper.setup.ts --test --experimental-test-coverage --test-reporter=./scripts/coverage-reporter.mjs --test-coverage-include=\"index.server.ts\" --test-coverage-include=\"index.client.tsx\" --test-coverage-include=\"client/**/*.tsx\" --test-coverage-include=\"server/**/*.ts\" --test-coverage-include=\"shared/**/*.ts\" --test-coverage-include=\"client/**/*.ts\" --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=92 tests/*.test.ts tests/elicitation*.integration.ts tests/sdk-current/*.integration.ts",
     "test:live": "node --import tsx scripts/live.ts",
     "test:live:mcp-proxy": "node --import tsx scripts/live-mcp-proxy.ts"
   },

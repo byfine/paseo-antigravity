@@ -681,6 +681,18 @@ test("usage slots receive only their own locator; session overrides do not mutat
   assert.deepEqual(reports.map(r => r.status === "available" && r.windows[0].usedPct), [25, 75]);
 });
 
+test("usage account identity skips empty homes and falls back to USERPROFILE before homedir", async () => {
+  const source = new Usage().registration();
+  const key = async (env: Record<string, string>) =>
+    (await source.discover({ kind: "global", launch: launchCode("", env) }))[0].key;
+  const profile = await key({ USERPROFILE: "/fixture/profile" });
+  assert.equal(profile, await key({ HOME: "/fixture/profile", USERPROFILE: "/other" }));
+  assert.equal(profile, await key({ ANTIGRAVITY_HOME: "", HOME: "  ", USERPROFILE: " /fixture/profile " }));
+  assert.equal(profile, await key({ ANTIGRAVITY_HOME: " /fixture/profile/.gemini/antigravity-cli ", HOME: "/other" }));
+  assert.notEqual(profile, await key({ USERPROFILE: "/fixture/other" }));
+  assert.equal(await key({ ANTIGRAVITY_HOME: " ", HOME: "", USERPROFILE: "" }), await key({}));
+});
+
 test("session usage merges environment for both query and account identity", async () => {
   const s = new Usage().registration();
   const code = `console.log(process.env.REPORT)`;

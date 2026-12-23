@@ -61,6 +61,76 @@ for (const meta of [false, true])
     assert.equal(calls.map(other, () => true, coerce), other);
   });
 
+test("completed calls evict only retired identities, never a pending sparse approval", () => {
+  const calls = new MetaToolCalls();
+  const map = (f: AcpStreamMessage) => calls.map(f, () => true, coerce);
+  map(update(wire("kill_agent")));
+  for (let i = 0; i < 4096; i++)
+    map(update({ ...wire("list_agents"), toolCallId: String(i), status: "completed" }));
+
+  const options = ["allow_once", "reject_once", "allow_always", "reject_always"].map(kind => ({ kind }));
+  const approval = map(permission({ rawInput: null, args: {} }, options));
+  const call = body(approval, "toolCall");
+  assert.equal(call.name, "mcp_paseo_kill_agent");
+  assert.deepEqual(call.rawInput, { agentId: "a" });
+  assert.deepEqual(call.args, call.rawInput);
+  assert.deepEqual((approval as any).params.options, options.slice(0, 2));
+  assert.equal(calls["retired"].size, 4096);
+  assert.equal(calls["active"].size, 1);
+  const done = body(map(update({ sessionUpdate: "tool_call_update", status: "completed" })));
+  assert.equal(done.name, call.name);
+  assert.deepEqual(done.rawInput, call.rawInput);
+  assert.equal(calls["active"].size, 0);
+  assert.equal(calls["retired"].size, 4096);
+  assert.ok([...calls["retired"].values()].every(entry => !("input" in entry)));
+  assert.equal(body(map(update({ toolCallId: "0" }))).name, undefined);
+  assert.equal(body(map(update({ toolCallId: "1" }))).name, "mcp_paseo_list_agents");
+  const late = body(map(update({ sessionUpdate: "tool_call_update" })));
+  assert.equal(late.name, call.name);
+  assert.equal(late.rawInput, undefined);
+  assert.equal(calls["active"].size, 0);
+  calls.clear();
+  assert.equal(calls["retired"].size, 0);
+});
+
+test("4097 pending calls retain their inputs for sparse approvals until cleared", () => {
+  const calls = new MetaToolCalls();
+  const map = (f: AcpStreamMessage) => calls.map(f, () => true, coerce);
+  for (let i = 0; i <= 4096; i++) map(update({ ...wire("kill_agent"), toolCallId: String(i) }));
+  assert.equal(calls["active"].size, 4097);
+  for (const toolCallId of ["0", "1", "4096"]) {
+    const approval = map(permission({ toolCallId }, [{ kind: "allow_always" }]));
+    assert.equal(body(approval, "toolCall").name, "mcp_paseo_kill_agent");
+    assert.deepEqual(body(approval, "toolCall").rawInput, { agentId: "a" });
+    assert.deepEqual((approval as any).params.options, []);
+  }
+  calls.clear();
+  assert.equal(calls["active"].size, 0);
+});
+
+test("a sparse approval without coercion keeps input until a terminal update, even if restoration stops", () => {
+  const calls = new Active();
+  calls.restore(update(wire("kill_agent")));
+  const approval = calls.restore(permission({}, [{ kind: "reject_always" }]));
+  assert.deepEqual(body(approval, "toolCall").rawInput, { agentId: "a" });
+  assert.deepEqual((approval as any).params.options, []);
+  const terminal = update({ sessionUpdate: "tool_call_update", status: "cancelled" });
+  assert.equal(calls.map(terminal, () => false), terminal);
+  assert.equal(calls["active"].size, 0);
+  assert.equal(calls["retired"].size, 1);
+  assert.equal(body(calls.restore(permission({}, [])), "toolCall").rawInput, undefined);
+});
+
+test("full terminal tool_call keeps normalized arguments on the frame only", () => {
+  const calls = new MetaToolCalls();
+  const map = (f: AcpStreamMessage) => calls.map(f, () => true, coerce);
+  const done = body(map(update({ ...wire("kill_agent"), status: "completed" })));
+  assert.deepEqual(done.rawInput, { agentId: "a" });
+  const late = body(map(update({ sessionUpdate: "tool_call_update" })));
+  assert.equal(late.name, done.name);
+  assert.equal(late.rawInput, undefined);
+});
+
 test("unchanged, ambiguous and non-Paseo legacy calls stay identical", () => {
   const calls = new MetaToolCalls(["paseo", "paseo_create"]);
   const ambiguous = update({ name: "mcp_paseo_create_agent", rawInput: { settings: "{}" } });

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
-import path from "node:path";
+import { isAbsolute, posix, win32 } from "node:path";
 import type { ProviderLaunch, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { modeMetadataFingerprint } from "./vendor";
 
@@ -23,67 +23,58 @@ const pathVariables = new Set([
   "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
 ]);
 const pathListVariables = new Set(["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"]);
+// win32.isAbsolute also accepts paths rooted on the current drive.
+const windowsAbsolute = (path: string) => /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(path);
 
 export const invalidCatalogCwd = "Catalog workspace directory is unavailable.";
-
-function isOfficialCommand(command: string, isWindows: boolean): boolean {
-  const pathOps = isWindows ? path.win32 : path.posix;
-  if (!pathOps.isAbsolute(command)) return false;
-  const base = pathOps.basename(command);
-  if (!isWindows) return base === "agy";
-  const lower = base.toLowerCase();
-  return lower === "agy" || lower === "agy.exe";
-}
-
-export function computeCatalogCacheKey(
-  launch: ProviderLaunch | undefined,
-  platform: NodeJS.Platform = process.platform,
-  providerId = "better-paseo-antigravity",
-): string | undefined {
-  const isWindows = platform === "win32";
-  const pathOps = isWindows ? path.win32 : path.posix;
-  if (!launch || !isOfficialCommand(launch.command, isWindows) ||
-      launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
-    return undefined;
-
-  // Equal relative paths can refer to different files in different workspaces.
-  // Empty single-path overrides use CLI/runtime defaults; path lists containing
-  // empty or relative entries conservatively retain the old per-target behavior.
-  // Windows environment variable names are matched case-insensitively (e.g. Path vs PATH).
-  for (const [rawName, value] of Object.entries(launch.env)) {
-    const name = isWindows ? rawName.toUpperCase() : rawName;
-    if (pathVariables.has(name) && value && !pathOps.isAbsolute(value))
-      return undefined;
-    if (pathListVariables.has(name) && value !== undefined &&
-        value.split(pathOps.delimiter).some(part => !pathOps.isAbsolute(part)))
-      return undefined;
-  }
-
-  // Include ALL env values (not an authentication-variable allowlist). Sort by
-  // code unit rather than locale; preserve argv order. Never return/log raw
-  // credentials, paths or arguments. No filesystem reads or CLI probes here.
-  const env = Object.entries(launch.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  const digest = createHash("sha256")
-    .update(JSON.stringify([`${providerId}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args, env]))
-    .digest("hex");
-  return `v1:${digest}`;
-}
 
 /** A host-owned cache identity, not a second cache or an authentication check. */
 export function createCatalogCacheKey(
   providerId = "better-paseo-antigravity",
+  platform = process.platform,
 ): NonNullable<ProviderRegistration["getCatalogCacheKey"]> {
   return async (target) => {
     // Check even warm hits, forced refreshes and unshared wrapper launches.
     // stat follows valid directory symlinks. Never expose its path-bearing errors.
     if (target.scope === "workspace") {
       const { cwd } = target;
-      if (typeof cwd !== "string" || !path.isAbsolute(cwd) ||
+      if (typeof cwd !== "string" || !isAbsolute(cwd) ||
           !(await stat(cwd).catch(() => undefined))?.isDirectory())
         throw new Error(invalidCatalogCwd);
     }
-    return computeCatalogCacheKey(target.launch, process.platform, providerId);
+    return catalogDigest(providerId, platform, target.launch);
   };
+}
+
+function catalogDigest(providerId: string, platform: NodeJS.Platform, launch?: ProviderLaunch): string | undefined {
+  const windows = platform === "win32";
+  const paths = windows ? win32 : posix;
+  const absolute = windows ? windowsAbsolute : posix.isAbsolute;
+  if (!launch || !absolute(launch.command) ||
+      !(windows ? /^agy(?:\.exe)?$/i : /^agy$/).test(paths.basename(launch.command)) ||
+      launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
+    return undefined;
+
+  // Equal relative paths can refer to different files in different workspaces.
+  // Empty single-path overrides use CLI/runtime defaults; path lists containing
+  // empty or relative entries conservatively retain the old per-target behavior.
+  const env = Object.entries(launch.env);
+  for (const [name, value] of env) {
+    const variable = windows ? name.toUpperCase() : name;
+    if (pathVariables.has(variable) && value && !absolute(value)) return undefined;
+    if (pathListVariables.has(variable) && value !== undefined &&
+        value.split(paths.delimiter).some(part => !absolute(part)))
+      return undefined;
+  }
+
+  // Include ALL env values (not an authentication-variable allowlist). Sort by
+  // code unit rather than locale; preserve argv order. Never return/log raw
+  // credentials, paths or arguments. No filesystem reads or CLI probes here.
+  env.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const digest = createHash("sha256")
+    .update(JSON.stringify([`${providerId}:catalog/v1`, modeMetadataFingerprint, launch.command, launch.args, env]))
+    .digest("hex");
+  return `v1:${digest}`;
 }
 
 // Keep the default provider namespace and callback; metadata changes invalidate its cache.

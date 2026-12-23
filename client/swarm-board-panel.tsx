@@ -96,7 +96,7 @@ export function formatBoardTime(raw: string): string {
 export function clipText(raw: string, maxChars = 160): string {
   const collapsed = raw.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, maxChars - 1)}…`;
+  return `${collapsed.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
 }
 
 function StatusBadge({

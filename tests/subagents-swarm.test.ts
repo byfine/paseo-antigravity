@@ -358,6 +358,61 @@ test("createAntigravityActivityObserver skips wrap, missing launch, unsafe id, a
   );
 });
 
+test("idle worker polls back off, reset for transcript, tools and turn end, and stay fast while busy", async t => {
+  const ws = await makeWorkspace("idle-poll");
+  const members = (phase: string) => writeSwarmJson(swarmFile(ws.appDataDir, "root", "members.json"), {
+    members: { worker: { conversation_id: "child", phase } },
+  });
+  await members("waiting");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const lastDelay = () => timers.mock.calls.at(-1)?.arguments[1];
+  const observer = createAntigravityActivityObserver({
+    sessionId: "parent", nativeSessionId: "root", history: "skip",
+    cwd: ws.cwd, launch: ws.launch, emit: () => {},
+  }, { enabled: () => true, pollIntervalMs: 10, idlePollMaxMs: 35 })!;
+  t.after(() => observer.onClose());
+  await observer.onReady();
+  assert.equal(lastDelay(), 10);
+  const poll = async (ms: number, expected: number) => {
+    const count = timers.mock.callCount();
+    t.mock.timers.tick(ms);
+    // Filesystem completion is real; only timer delivery is virtual.
+    const deadline = Date.now() + 3000;
+    while (timers.mock.callCount() === count && Date.now() < deadline)
+      await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(timers.mock.callCount(), count + 1);
+    assert.equal(lastDelay(), expected);
+  };
+  await poll(10, 20);
+  await poll(20, 35);
+  await poll(35, 35);
+  await appendJsonl(transcriptFile(ws.appDataDir, "root"), [{ type: "GENERIC" }]);
+  await poll(35, 10);
+  await poll(10, 20);
+  observer.onToolCall(makeToolCall({ id: "plain", name: "read_file" }));
+  assert.equal(lastDelay(), 10);
+  await poll(10, 10);
+  await poll(10, 20);
+  observer.onTurnEnd({ turnId: "turn", state: "completed" });
+  assert.equal(lastDelay(), 10);
+  await poll(0, 10); // immediate queued poll, no clock advance
+  await poll(10, 20);
+  await members("working");
+  await poll(20, 10);
+  await poll(10, 10);
+  await members("waiting");
+  await poll(10, 10);
+  await poll(10, 20);
+  observer.onToolCall(makeToolCall({ id: "board", name: "swarm" }));
+  await poll(0, 10);
+  await poll(10, 10);
+  await observer.onClose();
+  const count = timers.mock.callCount();
+  t.mock.timers.tick(1000);
+  assert.equal(timers.mock.callCount(), count);
+});
+
 test("teamwork invoke_subagent, nested child, send_message wake, manage_subagents, idle notice, and define_subagent redaction", async (t) => {
   const ws = await makeWorkspace("teamwork");
   const events: ActivityObserverEvent[] = [];
@@ -973,12 +1028,14 @@ test("swarm workers discover from members.json + plan.json, transition working -
 
 test("swarm worker initial waiting state, disabled-at-open lazy baseline, error/cancel/turn-end handling, and replay", async (t) => {
   const ws = await makeWorkspace("swarm-extra");
-  await writeSwarmJson(swarmFile(ws.appDataDir, "coord-2", "members.json"), {
-    members: {
-      waiter: { conversation_id: "w-wait", phase: "waiting", killed: false },
-      stopper: { conversation_id: "w-stop", phase: "stopped", killed: false },
-    },
-  });
+  const setWaiterPhase = (phase: "waiting" | "working") =>
+    writeSwarmJson(swarmFile(ws.appDataDir, "coord-2", "members.json"), {
+      members: {
+        waiter: { conversation_id: "w-wait", phase, killed: false },
+        stopper: { conversation_id: "w-stop", phase: "stopped", killed: false },
+      },
+    });
+  await setWaiterPhase("waiting");
   await writeJsonl(transcriptFile(ws.appDataDir, "w-wait"), [
     { step_index: 1, type: "ERROR_MESSAGE", error: "transient error" },
     { step_index: 2, type: "PLANNER_RESPONSE", tool_calls: [{ name: "define_subagent", args: { Name: '"A"', SystemPrompt: '"HIDDEN"' } }] },
@@ -1017,18 +1074,23 @@ test("swarm worker initial waiting state, disabled-at-open lazy baseline, error/
   );
   assert.equal(events.some((e) => e.type === "timeline.item" && e.sessionId === "w-wait"), false);
 
-  // Worker becomes working, emits an error, a running tool call, then observer closes cleanly canceling pending call.
-  await writeSwarmJson(swarmFile(ws.appDataDir, "coord-2", "members.json"), {
-    members: {
-      waiter: { conversation_id: "w-wait", phase: "working", killed: false },
-      stopper: { conversation_id: "w-stop", phase: "stopped", killed: false },
-    },
-  });
+  // Initial idle emits only completed. Exercise one full working turn so a
+  // stale started event cannot satisfy the wait for the next turn.
+  const waiterTurns = (state: "started" | "completed") =>
+    events.filter(e => e.type === "session.turn" && e.sessionId === "w-wait" && e.state === state).length;
+  await setWaiterPhase("working");
+  await waitFor(() => waiterTurns("started") === 1);
+  await setWaiterPhase("waiting");
+  await waitFor(() => waiterTurns("completed") === 2);
+
+  // Membership and transcript updates can arrive in different polls.
+  await setWaiterPhase("working");
   await appendJsonl(transcriptFile(ws.appDataDir, "w-wait"), [
     { step_index: 4, type: "ERROR_MESSAGE", error: "live error" },
     { step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 1"' } }] },
   ]);
   await waitFor(() =>
+    waiterTurns("started") >= 2 &&
     events.some(
       (e) =>
         e.type === "timeline.item" &&
