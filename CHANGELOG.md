@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-23
+
+### Added
+
+- Add opt-in ACP crash auto-recovery (`crash-recovery` host setting, off by default, max reconnects `1–5`, default `2`) for persisted sessions after confirmed unexpected `agy acp` exit code `1` during an active turn (#13).
+- Separate reconnect eligibility from automatic continuation eligibility: running tools, approved calls without a confirmed wire terminal (including idle restored approvals), and restored load-time approvals reconnect cleanly without automatic continuation so users can verify side effects first.
+- Isolate reconnect generations via internal SDK session IDs, generation-scoped permission IDs, and anonymous fallback message ID prefixes while keeping the host session ID, native persistence, local-activity observer continuity, and Stop reachability intact.
+- Add bilingual Settings UI for ACP crash auto-recovery with fail-closed store invalidation and document the full policy in `docs/crash-recovery.md`.
+
+### Fixed
+
+- Guarantee one `session.prompt_result` receipt per accepted wire steer when the CLI exits or its transport is replaced while the provider remains open.
+- Preserve host-authorized permission modes across reconnects so ACP wire snapshots or legacy `auto_accept` settings cannot escalate into `full-access` without explicit host authorization.
+- Preserve deferred-turn replacement `session.prompt_result` receipts across post-reconnect SDK session retirement.
+- Distinguish unfinished replay tools that return to `pending`/`in_progress` after `session/load` from confirmed terminal tool echoes, and preserve SSE continuation turn ownership across rejected wire steers so SSE and crash recovery remain mutually exclusive.
+
 ## [0.16.1] - 2026-12-22
 
 ### Added
