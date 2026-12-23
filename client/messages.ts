@@ -48,6 +48,21 @@ export const messages = defineTranslations({
       errRequired: "Enter a whole number.",
       errInteger: "Must be a whole number without decimals.",
       errRange: "Must be between {{min}} and {{max}}.",
+      crashSectionTitle: "ACP crash auto-recovery",
+      crashEnableLabel: "Reconnect after an unexpected ACP exit",
+      crashEnableHint:
+        "Off by default. Only reconnects a persisted session after a confirmed unexpected exit. If a tool or command was running, or an approved action has no final result yet, check the outcome yourself. The session reconnects without continuing automatically.",
+      crashLimitLabel: "Maximum reconnects",
+      crashLimitHint:
+        "Whole number from {{min}} to {{max}} (default {{defaultValue}}) per user message. Automatic continuations share the same limit.",
+      crashActionsHint: "The limit applies to future reconnect attempts on this host.",
+      crashResetButton: "Reset limit to 2",
+      crashEnabledToast: "ACP crash auto-recovery enabled for future session opens.",
+      crashDisabledToast: "ACP crash auto-recovery disabled.",
+      crashSavedToast: "ACP reconnect limit saved.",
+      crashResetToast: "ACP reconnect limit reset to 2.",
+      crashFooterNote:
+        "Enable before opening a session. Only while enabled, the plugin keeps a copy of the launch configuration in memory for recovery. It never writes this copy to disk. Turning recovery off clears it and stops pending reconnects.",
       mcpSectionTitle: "Paseo MCP lazy proxy",
       mcpEnableLabel: "Proxy the injected Paseo MCP tools",
       mcpEnableHint:
@@ -153,6 +168,21 @@ export const messages = defineTranslations({
       errRequired: "请输入整数。",
       errInteger: "请输入不含小数的整数。",
       errRange: "请输入 {{min}} 到 {{max}} 之间的整数。",
+      crashSectionTitle: "ACP 进程崩溃自动重连",
+      crashEnableLabel: "ACP 进程意外退出后自动重连",
+      crashEnableHint:
+        "默认关闭。仅在确认进程意外退出后重连已持久化的会话。若当时工具或命令正在执行，或刚审批通过但尚未收到最终结果，则只重连，不自动续接。请先核对执行结果。",
+      crashLimitLabel: "最大重连次数",
+      crashLimitHint:
+        "每条用户消息可重连 {{min}}–{{max}} 次（整数，默认 {{defaultValue}} 次）。自动续接共用此上限。",
+      crashActionsHint: "保存后，此主机后续的重连尝试按新上限执行。",
+      crashResetButton: "恢复默认上限（2 次）",
+      crashEnabledToast: "已开启 ACP 进程崩溃自动重连，对之后打开的会话生效。",
+      crashDisabledToast: "已关闭 ACP 进程崩溃自动重连。",
+      crashSavedToast: "已保存 ACP 重连上限。",
+      crashResetToast: "已将 ACP 重连上限恢复为 2 次。",
+      crashFooterNote:
+        "请在打开会话前开启。插件仅在开启时将用于重连的启动配置副本保留在内存中，不写入磁盘。关闭后立即清除副本并中止待处理的重连。",
       mcpSectionTitle: "Paseo MCP 延迟代理",
       mcpEnableLabel: "代理注入的 Paseo MCP 工具",
       mcpEnableHint:

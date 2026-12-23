@@ -8,7 +8,8 @@ Do not disable Antigravity's native capabilities or force its internal orchestra
 
 ## Active feature commitments
 
-None. Evaluate concrete ACP integration defects and user-visible reliability improvements before adding new work; do not add features merely to fill the roadmap.
+- Issue #13: [ACP crash auto-recovery](./docs/crash-recovery.md) is implemented behind a default-off host setting. Before release, verify real desktop/mobile Stop, restored approvals, manual-only reconnects and two-turn orchestration behavior. Check Windows process-tree cleanup separately. See [validation](./VALIDATION.md) for the offline evidence.
+- Keep recovery at the session level. Do not replay user prompts, infer command success from a disconnect or promise exactly-once external effects.
 
 ## Temporary compatibility layers
 

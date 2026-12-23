@@ -97,6 +97,7 @@ export interface ActivityObserverOptions {
 }
 
 export interface ActivityObserver {
+  resetRuntime(): void;
   onToolCall(call: AcpToolCallSnapshot): void;
   onTurnEnd(outcome: { turnId: string; state: "completed" | "failed" | "canceled" }): void;
   onReady(): Promise<void>;
@@ -304,6 +305,12 @@ class ActivityGeneration {
       }).catch(() => undefined);
     }
     return this.baselinePromise;
+  }
+
+  /** Keep local readers and native children, not a prior runtime's wire identities. */
+  resetRuntime() {
+    this.acpInvocations.clear();
+    this.handledTerminalCalls.clear();
   }
 
   onToolCall(toolCall: AcpToolCallSnapshot): void {
@@ -1583,6 +1590,7 @@ export function createAntigravityActivityObserver(
   let closed = false;
   let generation = options.enabled() ? new ActivityGeneration(context, appDataDir, options) : undefined;
   return {
+    resetRuntime: () => generation?.resetRuntime(),
     onToolCall: (call) => generation?.onToolCall(call),
     onTurnEnd: (outcome) => generation?.onTurnEnd(outcome),
     async onReady() {

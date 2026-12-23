@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { type AcpToolCallSnapshot, runAcpProvider } from "@getpaseo/plugin/server/acp";
-import { ProviderInputSchema } from "@getpaseo/plugin/server/provider";
+import { ProviderInputSchema, requireProviderCapabilities } from "@getpaseo/plugin/server/provider";
 import type {
   ProviderConnection,
   ProviderEvent,
@@ -11,7 +11,7 @@ import type {
   ProviderRegistration,
   ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
-import { toWireSteerBlocks } from "./wire-steer";
+import { toWireSteerBlocks, type WireSteerResult } from "./wire-steer";
 import {
   createTransport,
   type Context,
@@ -24,6 +24,7 @@ import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
 import { prepareWindowsHelper, WindowsHelperError } from "./windows-job";
 import { createCatalogCacheKey, getCatalogCacheKey, invalidCatalogCwd } from "./catalog-cache-key";
+import { CrashRecovery, type CrashRecoveryOptions, type CrashRecoveryStore } from "./crash-recovery";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
@@ -45,7 +46,10 @@ import {
 } from "./subagents";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
+type Source = "host" | "stall-recovery" | "crash-recovery";
 interface RequestState {
+  sdk?: string;
+  mode?: string | null;
   type: ProviderInput["type"];
   cancelling?: boolean;
   failure?: string;
@@ -66,6 +70,9 @@ interface RequestState {
 const DEFAULT_SUBAGENT_READY_DELAY_MS = 500;
 
 interface SessionActivityState {
+  nativeSessionId?: string;
+  appDataDir?: string | null;
+  cwd?: string;
   parentOpened: boolean;
   readyEmitted: boolean;
   closed: boolean;
@@ -93,6 +100,8 @@ export function provider(
     requiresConfiguration?: boolean;
     limits?: Limits;
     recovery?: RecoveryOptions;
+    crashRecovery?: CrashRecoveryOptions;
+    crashRecoveryStore?: CrashRecoveryStore;
     settings?: StallRecoverySettingsHandle;
     settingsStore?: RecoverySettingsStore;
     // Opt-in Paseo MCP lazy proxy. Absent or disabled leaves session.open untouched.
@@ -234,10 +243,19 @@ export function provider(
       const scope = new AsyncLocalStorage<Context & { request?: RequestState; transport?: OwnedTransport }>();
       const owned = new Set<OwnedTransport>();
       const proxies = new Set<McpProxy>();
+      const proxyClosures = new WeakMap<McpProxy, Promise<boolean>>();
+      const drains = new WeakMap<OwnedTransport, Promise<boolean>>();
+      const unclaimed = new Map<string, McpProxy>();
       const releaseProxy = (proxy: McpProxy) => {
-        proxies.delete(proxy);
-        return proxy.close();
+        let done = proxyClosures.get(proxy);
+        if (!done) {
+          done = proxy.close().then(() => true, () => false);
+          proxyClosures.set(proxy, done);
+          void done.then(() => proxies.delete(proxy));
+        }
+        return done;
       };
+      let crash: CrashRecovery | undefined;
       const mcpProxyStore = testOptions.mcpProxyStore;
       const localActivityStore = testOptions.localActivityStore;
       const sessionRegistry = testOptions.sessionRegistry;
@@ -257,7 +275,7 @@ export function provider(
       };
       // Stores read their defaults until loaded, so a slow or stuck first read only delays
       // startup briefly; it must not hold up the provider.
-      await Promise.all([waitStoreReady(mcpProxyStore), waitStoreReady(localActivityStore)]);
+      await Promise.all([waitStoreReady(mcpProxyStore), waitStoreReady(localActivityStore), waitStoreReady(testOptions.crashRecoveryStore)]);
       const readyDelayMs = Math.max(0, testOptions.subagentReadyDelayMs ?? DEFAULT_SUBAGENT_READY_DELAY_MS);
       const activities = new Map<string, SessionActivityState>();
       const pendingReady = new Set<string>();
@@ -304,8 +322,9 @@ export function provider(
       // While a session's open waits for its proxy to listen, later requests for that
       // session wait too, so they reach the SDK in the order they were sent.
       const opening = new Map<string, Promise<void>>();
+      const admissions = new Set<Promise<void>>();
       // Proxies that are still reading the upstream list; closing the provider stops them.
-      const starting = new Set<{ controller: AbortController; done: Promise<ProxyStart> }>();
+      const starting = new Set<{ sdk: string; controller: AbortController; done: Promise<ProxyStart> }>();
       const listeners = new Set<(e: ProviderEvent) => void>();
       const transports = new Map<string, OwnedTransport>();
       const sessionCapabilities = new Map<string, readonly string[]>();
@@ -324,6 +343,11 @@ export function provider(
       // send() acknowledges admission, not execution. prompt_result settles
       // each queued request, including failures reported asynchronously.
       const replacements = new Map<string, Set<string>>();
+      // SDK deferred retirement emits closed BEFORE a queued replacement's
+      // failure. Keep just the accepted receipt, never the retired session or
+      // its prompt. A generation's SDK ID is unique for this connection.
+      const promptOwners = new Map<string, RequestState>();
+      const receiptKey = (sdk: string, id: string) => JSON.stringify([sdk, id]);
       const forgetReplacement = (sessionId: string, messageId: string) => {
         const pending = replacements.get(sessionId);
         pending?.delete(messageId);
@@ -333,6 +357,48 @@ export function provider(
       let connectionClosing: Promise<void> | undefined;
       const emit = (e: ProviderEvent) => {
         if (!closed) for (const l of listeners) l(e);
+      };
+      // Wire steers bypass the SDK request lane. Own their receipts until either
+      // the wire settles or this particular transport loses the session.
+      type Receipt = { done: Promise<void>; settle(result?: WireSteerResult): void };
+      const steers = new Map<OwnedTransport, Map<string, Receipt>>();
+      const failSteers = (transport: OwnedTransport | undefined) => {
+        if (!transport) return;
+        for (const receipt of steers.get(transport)?.values() ?? []) receipt.settle();
+      };
+      const sendSteer = (
+        transport: OwnedTransport, sessionId: string, turnId: string, clientMessageId: string,
+        userText: string, send: () => Promise<WireSteerResult>,
+      ) => {
+        const pending = steers.get(transport) ?? new Map<string, Receipt>();
+        steers.set(transport, pending);
+        let resolve!: () => void;
+        const done = new Promise<void>(r => { resolve = r; });
+        const settle = (result?: WireSteerResult) => {
+          if (pending.get(clientMessageId) !== receipt) return;
+          pending.delete(clientMessageId);
+          if (!pending.size) steers.delete(transport);
+          resolve();
+          if (closed) return;
+          if (result?.ok && transports.get(sessionId) !== transport) result = undefined;
+          if (result?.ok) {
+            emit({ type: "timeline.item", sessionId,
+              item: { type: "user_message", id: clientMessageId, text: userText, clientMessageId } });
+            emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "steer", turnId } });
+          } else {
+            emit({ type: "session.prompt_result", sessionId, clientMessageId, result: {
+              type: "failed", error: { message: result?.error ?? "Wire steer failed: the connection was lost or replaced." },
+            } });
+          }
+        };
+        const receipt = { done, settle };
+        pending.set(clientMessageId, receipt);
+        try {
+          void send().then(settle, () => settle());
+        } catch {
+          settle();
+        }
+        return done;
       };
       const store = testOptions.settingsStore ??
         (testOptions.settings ? createRecoverySettingsStore(testOptions.settings) : undefined);
@@ -362,7 +428,7 @@ export function provider(
         // Do not enqueue an automatic prompt behind configure/open/close work in
         // the SDK mutation lane: an admitted queued prompt cannot be retracted.
         pending,
-        send: input => connection.send(input, true),
+        send: input => send(input, "stall-recovery"),
         emit,
       }, testOptions.limits?.stall ?? defaults.stall!, {
         ...testOptions.recovery,
@@ -419,7 +485,7 @@ export function provider(
           return Promise.resolve({ note: `${inactive}the MCP server "${other}" makes its tool names ambiguous.` });
         const server = input.config.mcpServers.paseo;
         const controller = new AbortController();
-        const done = (testOptions.createMcpProxy ?? createMcpProxy)({
+        const started = (testOptions.createMcpProxy ?? createMcpProxy)({
           upstream: target.upstream,
           headers: "headers" in server ? server.headers : undefined,
           directTools: target.settings.directTools,
@@ -430,12 +496,21 @@ export function provider(
           onShadowed: names => mcpProxyNotice(sessionId,
             `A Paseo tool named ${names.join(" and ")} appeared after this session started and is hidden in it. Reconnect the session to use it.`),
         }).then((proxy): ProxyStart => {
+          if (controller.signal.aborted) {
+            void releaseProxy(proxy);
+            return {};
+          }
           proxies.add(proxy);
           return { proxy };
         }, (error): ProxyStart => error instanceof MetaToolCollision
           ? { upstreamOwnsNames: true, note: `${inactive}a Paseo tool is already named ${error.names.join(" and ")}.` }
           : { note: "The Paseo MCP lazy proxy could not start. This session uses the full Paseo tool list." });
-        const entry = { controller, done };
+        // Do not leave the admission and its captured launch input attached to
+        // an uncooperative factory. A proxy that arrives after abort is disposed above.
+        const done = Promise.race([started, new Promise<ProxyStart>(resolve => {
+          controller.signal.addEventListener("abort", () => resolve({}), { once: true });
+        })]);
+        const entry = { controller, done, sdk: crash?.sdk(sessionId) ?? sessionId };
         starting.add(entry);
         void done.then(() => starting.delete(entry));
         return done;
@@ -451,14 +526,16 @@ export function provider(
             ? { ...call, name: call.title } : call;
           const mapped = vendor.toolCall ? vendor.toolCall(named, context) : named;
           const origin = scope.getStore()?.transport;
-          const current = transports.get(context.sessionId);
-          if (!origin || origin === current) {
-            const activity = activities.get(context.sessionId);
+          const host = crash ? crash.liveHost(context.sessionId) : context.sessionId;
+          const current = host && transports.get(host);
+          if (host && (!origin || origin === current) && (!crash || !origin?.watch.sdkNativeSessionId ||
+              !origin.watch.replaying(origin.watch.sdkNativeSessionId) || scope.getStore()?.request?.history === "replay")) {
+            const activity = activities.get(host);
             if (activity) activity.observer?.onToolCall(mapped);
             else if (mapped.name === "invoke_subagent" && localActivityStore?.get().enabled) {
               // session/load can deliver history before the SDK opens its parent.
               const open = scope.getStore()?.request;
-              if (open?.sessionId === context.sessionId) open.replayCalls?.set(mapped.id, mapped);
+              if (open?.sessionId === host && open.history === "replay") open.replayCalls?.set(mapped.id, mapped);
             }
           }
           return mapped;
@@ -467,7 +544,8 @@ export function provider(
           const result = vendor.toolCallTimeline(call, context);
           const transport = scope.getStore()?.transport;
           const native = transport?.watch.sdkNativeSessionId;
-          if (native && transport && transports.get(context.sessionId) === transport)
+          const host = crash ? crash.liveHost(context.sessionId) : context.sessionId;
+          if (host && native && transport && transports.get(host) === transport)
             transport.watch.toolTimeline(native, call.id, !result ? "ordinary" : result.items.length ? "todo" : "hidden");
           return result;
         },
@@ -492,12 +570,23 @@ export function provider(
               throw error;
             }
           }
-          if (closed) throw new Error("Provider is closed.");
+          if (closed || (context.sessionId && context.request?.sdk && crash &&
+              !crash.acceptsConnector(context.sessionId, context.request.sdk))) throw new Error("Provider is closed.");
+          // The provider ID is connection-scoped. A changed local root must
+          // never inherit the original observer, even if a wrapper reused a cwd.
+          if (context.sessionId && context.request?.sdk !== context.sessionId && crash) {
+            const activity = activities.get(context.sessionId);
+            const appDataDir = context.request?.wrap?.length ? null : resolveAntigravityAppDataDir({
+              ...launch, env: { ...launch.env, ...context.env },
+            });
+            if (activity && (activity.cwd !== context.cwd || activity.appDataDir !== appDataDir))
+              throw new Error("Session launch identity changed during reconnect.");
+          }
           const transport = createTransport(
             launch,
             context,
             (message) => {
-              if (context.sessionId) {
+              if (context.sessionId && transports.get(context.sessionId) === transport) {
                 emit({
                   type: "session.notice",
                   sessionId: context.sessionId,
@@ -512,7 +601,7 @@ export function provider(
             testOptions.limits,
             (message) => {
               if (context.request) context.request.failure ??= message;
-              if (context.sessionId && !failures.has(context.sessionId))
+              if (context.sessionId && transports.get(context.sessionId) === transport && !failures.has(context.sessionId))
                 failures.set(context.sessionId, message);
             },
             turnId => {
@@ -539,8 +628,15 @@ export function provider(
             },
           );
           if (context.sessionId) {
+            const previous = transports.get(context.sessionId);
             context.transport = transport;
             transports.set(context.sessionId, transport);
+            if (context.request?.sdk !== context.sessionId) {
+              const activity = activities.get(context.sessionId);
+              activity?.linkedCalls.clear();
+              activity?.observer?.resetRuntime();
+            }
+            failSteers(previous);
           }
           owned.add(transport);
           // The proxy lives exactly as long as the agy process that was told its address:
@@ -548,10 +644,12 @@ export function provider(
           const proxy = context.request?.proxy;
           if (proxy && context.request) {
             context.request.proxyOwned = true;
-            void transport.finished.then(() => releaseProxy(proxy));
+            if (context.request.sdk) unclaimed.delete(context.request.sdk);
+            drains.set(transport, transport.finished.then(() => releaseProxy(proxy)));
           }
           void transport.finished.then(() => {
             owned.delete(transport);
+            failSteers(transport);
             for (const [id, stop] of stops)
               if (stop.transport === transport) settleStop(id, "disposed");
             // SDK terminal events may arrive after process cleanup. Keep its Watch
@@ -590,9 +688,74 @@ export function provider(
         // may already have released this ID and the host may have reused it.
         if (requests.get(input.requestId) === original) requests.delete(input.requestId);
       };
+      if ((testOptions.crashRecovery || testOptions.crashRecoveryStore) && core.capabilities.includes("session.persistence")) {
+        crash = new CrashRecovery({
+          transport: host => transports.get(host),
+          pending, stallBusy: (host, turnId) => recovery.busy(host, turnId),
+          invalidateStall: host => recovery.invalidate(host),
+          send: input => send(input, "crash-recovery"),
+          publish: event => publish(event),
+          reply: event => {
+            if (event.type === "request.completed" || event.type === "request.failed") requests.delete(event.requestId);
+            emit(event);
+          },
+          forget: id => { requests.delete(id); },
+          orphanClose: (sdk, requestId) => {
+            void core.send({ type: "session.close", sessionId: sdk, requestId }).catch(() => {});
+          },
+          restored: (host, opened, native) => {
+            const activity = activities.get(host);
+            if (activity && activity.nativeSessionId !== native) return false;
+            sessionCapabilities.set(host, opened.capabilities);
+            return true;
+          },
+          release: async (host, sdk) => {
+            const pending = [...starting].filter(entry => entry.sdk === sdk);
+            for (const entry of pending) entry.controller.abort();
+            const t = transports.get(host);
+            const proxy = unclaimed.get(sdk);
+            unclaimed.delete(sdk);
+            const proxyStops = pending.map(async entry => {
+              const result = await entry.done;
+              return !result.proxy || releaseProxy(result.proxy);
+            });
+            if (proxy) proxyStops.push(releaseProxy(proxy));
+            if (t) {
+              await t.close();
+              const drained = await drains.get(t);
+              const evidence = t.crashEligibility();
+              if (t.cleanupFailed || drained === false ||
+                  (!evidence.intentionalClose && evidence.failureKind && evidence.vetoed)) return false;
+            }
+            return (await Promise.all(proxyStops)).every(Boolean);
+          },
+        }, testOptions.crashRecovery ?? {}, testOptions.crashRecoveryStore);
+      }
       const off = core.onEvent((e) => {
-        const wireStopReason = "sessionId" in e
-          ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
+        // A late ready from an earlier SDK generation must not release a host
+        // request that happens to reuse the initial open's request ID.
+        if (crash && "sessionId" in e) {
+          const host = crash.host(e.sessionId);
+          if (e.type === "session.prompt_result" && crash.internal(e.sessionId)) {
+            const key = receiptKey(e.sessionId, e.clientMessageId);
+            const owner = promptOwners.get(key);
+            if (owner) {
+              promptOwners.delete(key);
+              // Do not publish through Watch, Recovery or replacements: the
+              // host ID may already describe a new, unrelated runtime.
+              if (!host && e.result.type === "failed") {
+                emit({ ...e, sessionId: owner.sessionId! });
+                return;
+              }
+            }
+          }
+          if (!host) {
+            if (e.type === "session.ready") crash.route(e); // orphan cleanup only
+            return;
+          }
+          const origin = scope.getStore();
+          if (origin?.transport && origin.sessionId === host && transports.get(host) !== origin.transport) return;
+        }
         const requestFailure = e.type === "request.failed"
           ? requests.get(e.requestId)?.failure : undefined;
         const openRequest = e.type === "session.opened" && e.restoration === "core" && !e.parentSessionId
@@ -606,18 +769,33 @@ export function provider(
           // dispatch that admitted them. A late reply must not settle a new
           // probe or Stop that has since taken the same host ID.
           const origin = scope.getStore()?.request;
+          if (crash && origin?.sdk && settled?.sdk && origin.sdk !== settled.sdk) return;
           if ((origin?.type === "catalog" || origin?.type === "sessions") && origin !== settled) return;
           if ((e.type === "catalog" || e.type === "sessions") && settled?.type !== e.type) return;
           // An open that settled before any agy process started leaves nothing to own its proxy.
           if (settled?.proxy && !settled.proxyOwned) void releaseProxy(settled.proxy);
           requests.delete(e.requestId);
+          if (e.type === "request.completed" && settled?.type === "session.configure" &&
+              settled.sdk && settled.mode !== undefined)
+            crash?.confirmHostMode(settled.sdk, settled.mode);
           if (settled?.type === "session.interrupt")
             settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
           if (settled?.cancelling) return;
         }
-        if (e.type === "session.prompt_result")
-          forgetReplacement(e.sessionId, e.clientMessageId);
+        if (e.type === "session.prompt_result") {
+          const host = crash ? crash.host(e.sessionId) : e.sessionId;
+          if (host) forgetReplacement(host, e.clientMessageId);
+        }
+        const routed = crash ? crash.route(e) : e;
+        if (routed) publish(routed, openRequest, requestFailure);
+      });
+      function publish(e: ProviderEvent, openRequest?: RequestState, requestFailure?: string) {
+        const wireStopReason = "sessionId" in e
+          ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
         if (e.type === "session.closed" || e.type === "session.runtime_failed") {
+          const origin = scope.getStore();
+          if (!origin?.transport || origin.sessionId === e.sessionId)
+            failSteers(origin?.transport ?? transports.get(e.sessionId));
           stopSessionActivity(e.sessionId);
           pendingReady.delete(e.sessionId);
           sessionCapabilities.delete(e.sessionId);
@@ -677,7 +855,9 @@ export function provider(
               : undefined;
           const nativeSessionId = transport?.watch.sdkNativeSessionId ?? persistedId;
           stopSessionActivity(e.sessionId);
+          const appDataDir = wrap?.length ? null : resolveAntigravityAppDataDir(sessionLaunch);
           const activity: SessionActivityState = {
+            nativeSessionId, appDataDir, cwd: e.cwd,
             parentOpened: false,
             readyEmitted: false,
             closed: false,
@@ -686,7 +866,6 @@ export function provider(
           };
           activities.set(e.sessionId, activity);
           openedActivity = { sessionId: e.sessionId, activity };
-          const appDataDir = wrap?.length ? null : resolveAntigravityAppDataDir(sessionLaunch);
           sessionRegistry?.register(e.sessionId, appDataDir && nativeSessionId && isSafeSessionId(nativeSessionId)
             ? { nativeSessionId, appDataDir, cwd: e.cwd, providerId: id }
             : { observable: false, nativeSessionId, cwd: e.cwd, providerId: id });
@@ -725,7 +904,10 @@ export function provider(
           const watch = transports.get(e.sessionId)?.watch;
           if (e.state === "started") watch?.startTurn(e.turnId);
           else {
-            activities.get(e.sessionId)?.observer?.onTurnEnd({ turnId: e.turnId, state: e.state });
+            // A deferred crash terminal belongs to the previous runtime. Do not
+            // terminalize a live invocation received immediately after load.
+            if (!crash || watch?.turn?.turnId === e.turnId)
+              activities.get(e.sessionId)?.observer?.onTurnEnd({ turnId: e.turnId, state: e.state });
             if (watch?.turn?.turnId === e.turnId) {
               const t = watch.turn;
               // A successor can retire a deferred turn without wire cancel. Read
@@ -793,275 +975,270 @@ export function provider(
             pendingReady.add(e.sessionId);
           }
         }
-      });
+      }
       const connection = {
         version: core.version,
         capabilities,
+        close,
         onEvent(l: (e: ProviderEvent) => void) {
           listeners.add(l);
           return () => {
             listeners.delete(l);
           };
         },
-        send(input: ProviderInput | Cancel, automatic = false): Promise<void> {
-          if (closed) return Promise.reject(new Error("Provider is closed."));
-          if (input.type === "request.cancel") return cancel(input);
-          const requestId = "requestId" in input && typeof input.requestId === "string"
-            ? input.requestId : undefined;
-          const target = mcpProxyTarget(input);
-          if (input.type === "session.open") {
-            // The SDK registers a session only when its open has finished, and until then it
-            // admits a second open of the same ID. A proxied session must have one runtime,
-            // so its ID is taken from the moment its open is received.
-            const opens = [...requests.values()].filter(r => r.open && r.sessionId === input.sessionId);
-            if (opens.some(r => r.open === "proxied") || (target && opens.length))
-              return Promise.reject(new Error(`Session already exists: ${input.sessionId}`));
+        send: (input: ProviderInput | Cancel) => send(input, "host"),
+      };
+      function send(input: ProviderInput | Cancel, source: Source): Promise<void> {
+        if (closed) return Promise.reject(new Error("Provider is closed."));
+        if (input.type === "request.cancel") return cancel(input);
+        const requestId = "requestId" in input ? input.requestId : undefined;
+        const host = "sessionId" in input ? input.sessionId : undefined;
+        if (requestId !== undefined && (requests.has(requestId) || (source === "host" && crash?.internal(requestId))))
+          return Promise.reject(new Error("Request ID is already in use."));
+        if (input.type === "session.open" && [...requests.values()].some(r => r.open && r.sessionId === host))
+          return Promise.reject(new Error(`Session already exists: ${host}`));
+        if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
+          return Promise.reject(new Error(invalidCatalogCwd));
+        const reservation: RequestState = { type: input.type, sessionId: host };
+        if (requestId !== undefined) requests.set(requestId, reservation);
+        const rollback = (error: unknown): never => {
+          if (requestId !== undefined && requests.get(requestId) === reservation) {
+            requests.delete(requestId);
+            if (input.type === "session.open") crash?.rejected(requestId);
           }
-          const gatedSession = "sessionId" in input ? input.sessionId : undefined;
-          const gate = gatedSession === undefined ? undefined : opening.get(gatedSession);
-          if (gate) {
-            // Only the dispatch waits. The request ID is taken now, as for any request.
-            if (requestId !== undefined && requests.has(requestId))
-              return Promise.reject(new Error("Request ID is already in use."));
-            const held: RequestState = { type: input.type, sessionId: gatedSession };
-            if (requestId !== undefined) requests.set(requestId, held);
-            return gate.then(() => {
-              if (requestId !== undefined && requests.get(requestId) === held) requests.delete(requestId);
-              return connection.send(input, automatic);
-            });
+          throw error;
+        };
+        const dispatch = () => dispatchReserved(input, source, reservation);
+        try {
+          if (source === "host" && crash && "sessionId" in input) {
+            if (input.type === "session.can_stop_runtime") requireProviderCapabilities(core.capabilities, input);
+            const held = crash.admit(input, dispatch);
+            if (held) return held;
           }
-          if (requestId !== undefined && requests.has(requestId))
-            return Promise.reject(new Error("Request ID is already in use."));
-          if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
-            return Promise.reject(new Error(invalidCatalogCwd));
-          if (!automatic) recovery.userInput(input);
-          if (input.type === "session.prompt") {
-            const readyActivity = activities.get(input.sessionId);
-            if (readyActivity?.readyTimer !== undefined) {
-              markActivityReady(input.sessionId, readyActivity);
-            }
+          const gate = host && opening.get(host);
+          const sent = (gate && source === "host" ? gate.then(dispatch) : dispatch()).catch(rollback);
+          if (host && opening.has(host)) {
+            admissions.add(sent);
+            const release = () => { admissions.delete(sent); };
+            void sent.then(release, release);
           }
+          return sent;
+        } catch (error) {
+          return Promise.reject(error).catch(rollback);
+        }
+      }
+      function dispatchReserved(input: ProviderInput, source: Source, reservation: RequestState): Promise<void> {
+        if (closed) return Promise.reject(new Error("Provider is closed."));
+        const target = mcpProxyTarget(input);
+        const sdkInput = crash && "sessionId" in input ? crash.toSdk(input) : input;
+        if ("sessionId" in sdkInput) reservation.sdk = sdkInput.sessionId;
+        if (source === "host" && input.type === "session.configure") reservation.mode = input.changes.mode;
+        if (source === "host") recovery.userInput(input);
+        if (input.type === "session.prompt") {
+          const readyActivity = activities.get(input.sessionId);
+          if (readyActivity?.readyTimer !== undefined) {
+            markActivityReady(input.sessionId, readyActivity);
+          }
+        }
+        if (
+          source === "host" &&
+          input.type === "session.prompt" &&
+          input.prompt.delivery === "steer" &&
+          input.prompt.outputSchema === undefined
+        ) {
+          const transport = transports.get(input.sessionId);
+          const existing = transport && steers.get(transport)?.get(input.prompt.clientMessageId);
+          if (existing) return existing.done;
+          const turn = transport?.watch.turn;
+          const nativeSessionId = turn?.nativeSessionId;
+          const negotiated = sessionCapabilities.get(input.sessionId);
           if (
-            !automatic &&
-            input.type === "session.prompt" &&
-            input.prompt.delivery === "steer" &&
-            input.prompt.outputSchema === undefined
+            transport?.usable &&
+            nativeSessionId &&
+            negotiated?.includes("prompt.steer") &&
+            transport.canWireSteer(nativeSessionId) &&
+            ProviderInputSchema.safeParse(input).success
           ) {
-            const transport = transports.get(input.sessionId);
-            const turn = transport?.watch.turn;
-            const nativeSessionId = turn?.nativeSessionId;
-            const negotiated = sessionCapabilities.get(input.sessionId);
-            if (
-              transport?.usable &&
-              nativeSessionId &&
-              negotiated?.includes("prompt.steer") &&
-              transport.canWireSteer(nativeSessionId) &&
-              ProviderInputSchema.safeParse(input).success
-            ) {
-              const acpBlocks = toWireSteerBlocks(input.prompt.input, negotiated);
-              if (acpBlocks) {
-                const turnId = turn.turnId;
-                const clientMessageId = input.prompt.clientMessageId;
-                const userText = acpBlocks
-                  .filter(
-                    (block): block is { type: "text"; text: string } =>
-                      block.type === "text" && typeof block.text === "string",
-                  )
-                  .map((block) => block.text)
-                  .join("\n");
-                return transport.steerPrompt(nativeSessionId, acpBlocks).then((res) => {
-                  if (closed || transports.get(input.sessionId) !== transport) return;
-                  if (res.ok) {
-                    emit({
-                      type: "timeline.item",
-                      sessionId: input.sessionId,
-                      item: {
-                        type: "user_message",
-                        id: clientMessageId,
-                        text: userText,
-                        clientMessageId,
-                      },
-                    });
-                    emit({
-                      type: "session.prompt_result",
-                      sessionId: input.sessionId,
-                      clientMessageId,
-                      result: { type: "steer", turnId },
-                    });
-                  } else {
-                    emit({
-                      type: "session.prompt_result",
-                      sessionId: input.sessionId,
-                      clientMessageId,
-                      result: {
-                        type: "failed",
-                        error: { message: res.error },
-                      },
-                    });
-                  }
-                });
+            const acpBlocks = toWireSteerBlocks(input.prompt.input, negotiated);
+            if (acpBlocks) {
+              const turnId = turn.turnId;
+              const clientMessageId = input.prompt.clientMessageId;
+              const userText = acpBlocks
+                .filter(
+                  (block): block is { type: "text"; text: string } =>
+                    block.type === "text" && typeof block.text === "string",
+                )
+                .map((block) => block.text)
+                .join("\n");
+              return sendSteer(transport, input.sessionId, turnId, clientMessageId, userText,
+                () => transport.steerPrompt(nativeSessionId, acpBlocks));
+            }
+          }
+        }
+        let ownedReceipt: string | undefined;
+        if (source === "host" && sdkInput.type === "session.prompt" && crash?.internal(sdkInput.sessionId)) {
+          ownedReceipt = receiptKey(sdkInput.sessionId, sdkInput.prompt.clientMessageId);
+          if (promptOwners.has(ownedReceipt)) return Promise.reject(new Error("Client message ID is already in use."));
+          // Refuse excess work rather than evicting an outstanding receipt.
+          if (promptOwners.size >= 4096) return Promise.reject(new Error("Too many pending prompt receipts."));
+          promptOwners.set(ownedReceipt, reservation);
+        }
+        if (input.type === "session.open") {
+          reservation.open = target ? "proxied" : "plain";
+          reservation.history = localActivityStore?.get().enabled ? input.history : "skip";
+          reservation.env = input.config.env;
+          if (subsessionEnabled && reservation.history === "replay") reservation.replayCalls = new Map();
+          reservation.wrap = (input.config as { wrap?: readonly [string, ...string[]] }).wrap;
+        }
+        // Capture identity before dispatch. Admission is async but immediate;
+        // its rejection rolls back only this provisional Stop token. Request
+        // completion may arrive before send().then(), so never arm in then().
+        let stopId: string | undefined;
+        let stopEntry: {transport: OwnedTransport; token: number} | undefined;
+        if (input.type === "session.interrupt" && typeof input.requestId === "string" &&
+            input.requestId.length > 0 && !stops.has(input.requestId)) {
+          const transport = transports.get(input.sessionId);
+          const token = transport?.watch.requestStop(undefined, source === "stall-recovery" ? "recovery" : "user");
+          if (transport && token !== undefined) {
+            stopId = input.requestId;
+            stopEntry = {transport, token};
+            stops.set(stopId, stopEntry);
+          }
+        }
+        const rollbackAdmission = () => {
+          if (ownedReceipt && promptOwners.get(ownedReceipt) === reservation) promptOwners.delete(ownedReceipt);
+          if (stopId !== undefined && stops.get(stopId) === stopEntry) settleStop(stopId, "rejected");
+        };
+        const replacement = input.type === "session.prompt" && input.prompt.delivery !== "steer"
+          ? { sessionId: input.sessionId, id: input.prompt.clientMessageId } : undefined;
+        if (replacement) {
+          let pending = replacements.get(replacement.sessionId);
+          if (!pending) replacements.set(replacement.sessionId, pending = new Set());
+          pending.add(replacement.id);
+        }
+        const context: Context =
+          input.type === "session.open"
+            ? {
+                cwd: input.config.cwd,
+                env: input.config.env,
+                sessionId: input.sessionId,
+                mcpServerNames: Object.keys(input.config.mcpServers),
               }
-            }
-          }
-          const reservation: RequestState = {
-            type: input.type,
-            sessionId: "sessionId" in input ? input.sessionId : undefined,
-            ...(input.type === "session.open"
-              ? {
-                  open: target ? "proxied" as const : "plain" as const,
-                  history: localActivityStore?.get().enabled ? input.history : "skip" as const,
-                  env: input.config.env,
-                  replayCalls: subsessionEnabled && input.history === "replay" && localActivityStore?.get().enabled
-                    ? new Map<string, AcpToolCallSnapshot>() : undefined,
-                  wrap: (input.config as { wrap?: readonly [string, ...string[]] }).wrap,
-                }
-              : {}),
-          };
-          // Capture identity before dispatch. Admission is async but immediate;
-          // its rejection rolls back only this provisional Stop token. Request
-          // completion may arrive before send().then(), so never arm in then().
-          let stopId: string | undefined;
-          let stopEntry: {transport: OwnedTransport; token: number} | undefined;
-          if (input.type === "session.interrupt" && typeof input.requestId === "string" &&
-              input.requestId.length > 0 && !stops.has(input.requestId)) {
-            const transport = transports.get(input.sessionId);
-            const token = transport?.watch.requestStop(undefined, automatic ? "recovery" : "user");
-            if (transport && token !== undefined) {
-              stopId = input.requestId;
-              stopEntry = {transport, token};
-              stops.set(stopId, stopEntry);
-            }
-          }
-          const rollbackStop = () => {
-            if (requestId !== undefined && requests.get(requestId) === reservation)
-              requests.delete(requestId);
-            if (stopId !== undefined && stops.get(stopId) === stopEntry) settleStop(stopId, "rejected");
-          };
-          const replacement = input.type === "session.prompt" && input.prompt.delivery !== "steer"
-            ? { sessionId: input.sessionId, id: input.prompt.clientMessageId } : undefined;
-          if (replacement) {
-            let pending = replacements.get(replacement.sessionId);
-            if (!pending) replacements.set(replacement.sessionId, pending = new Set());
-            pending.add(replacement.id);
-          }
-          const context: Context =
-            input.type === "session.open"
-              ? {
-                  cwd: input.config.cwd,
-                  env: input.config.env,
-                  sessionId: input.sessionId,
-                  mcpServerNames: Object.keys(input.config.mcpServers),
-                }
-              : {
-                  // sessions.cwd is an ACP query filter, not a launch directory.
-                  cwd: input.type === "catalog" && input.cwd !== undefined ? input.cwd : homedir(),
-                  env: {},
-                };
-          if (requestId !== undefined) requests.set(requestId, reservation);
-          try {
-            // Only an open that needs a proxy waits; every other request, and every request
-            // while the setting is off, keeps its original synchronous dispatch.
-            if (target) {
-              const open = input as SessionOpen;
-              let admitted!: () => void;
-              const waiting = new Promise<void>(resolve => { admitted = resolve; });
-              opening.set(open.sessionId, waiting);
-              const admit = () => {
-                if (opening.get(open.sessionId) === waiting) opening.delete(open.sessionId);
-                admitted();
+            : {
+                // sessions.cwd is an ACP query filter, not a launch directory.
+                cwd: input.type === "catalog" && input.cwd !== undefined ? input.cwd : homedir(),
+                env: {},
               };
-              return startMcpProxy(open, target).then(started => {
-                if (closed) {
-                  if (started.proxy) void releaseProxy(started.proxy);
-                  throw new Error("Provider is closed.");
-                }
-                let sent: Promise<void>;
-                try {
-                  if (started.proxy) {
-                    reservation.proxy = started.proxy;
-                    const paseo = open.config.mcpServers.paseo;
-                    sent = scope.run({ ...context, metaTools: "proxy", coerceToolArgs: started.proxy.coerce, request: reservation },
-                      () => core.send({ ...open,
-                        config: { ...open.config, mcpServers: { ...open.config.mcpServers,
-                          paseo: { ...paseo, url: started.proxy!.url, headers: started.proxy!.headers } } },
-                      } as SessionOpen));
-                  } else sent = scope.run({ ...context, request: reservation,
-                    ...(started.upstreamOwnsNames ? { metaTools: "upstream" as const } : {}) },
-                    () => core.send(open));
-                } finally {
-                  // The SDK has admitted or refused the open by now.
-                  admit();
-                }
-                // Said only once the SDK has taken the open: a refused one must not leave a
-                // notice on the session that already has this ID.
-                const { note } = started;
-                return note === undefined ? sent : sent.then(() => mcpProxyNotice(open.sessionId, note));
-              }).catch(error => {
+        try {
+          // Only an open that needs a proxy waits; every other request, and every request
+          // while the setting is off, keeps its original synchronous dispatch.
+          if (target) {
+            const open = input as SessionOpen;
+            let admitted!: () => void;
+            const waiting = new Promise<void>(resolve => { admitted = resolve; });
+            opening.set(open.sessionId, waiting);
+            const admit = () => {
+              if (opening.get(open.sessionId) === waiting) opening.delete(open.sessionId);
+              admitted();
+            };
+            return startMcpProxy(open, target).then(async started => {
+              if (closed || (crash && !crash.acceptsConnector(open.sessionId, reservation.sdk!))) {
+                if (started.proxy) await releaseProxy(started.proxy);
+                throw new Error("Provider is closed.");
+              }
+              let sent: Promise<void>;
+              try {
+                if (started.proxy) {
+                  reservation.proxy = started.proxy;
+                  if (source === "crash-recovery") unclaimed.set(reservation.sdk!, started.proxy);
+                  const paseo = open.config.mcpServers.paseo;
+                  sent = scope.run({ ...context, metaTools: "proxy", coerceToolArgs: started.proxy.coerce, request: reservation },
+                    () => core.send({ ...open, sessionId: reservation.sdk!,
+                      config: { ...open.config, mcpServers: { ...open.config.mcpServers,
+                        paseo: { ...paseo, url: started.proxy!.url, headers: started.proxy!.headers } } },
+                    } as SessionOpen));
+                } else sent = scope.run({ ...context, request: reservation,
+                  ...(started.upstreamOwnsNames ? { metaTools: "upstream" as const } : {}) },
+                  () => core.send(sdkInput));
+              } finally {
+                // The SDK has admitted or refused the open by now.
                 admit();
-                if (reservation.proxy && !reservation.proxyOwned) void releaseProxy(reservation.proxy);
-                rollbackStop();
-                throw error;
-              });
-            }
-            return scope.run({ ...context, request: reservation }, () => core.send(input)).catch(error => {
-              if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
-              rollbackStop();
+              }
+              // Said only once the SDK has taken the open: a refused one must not leave a
+              // notice on the session that already has this ID.
+              const { note } = started;
+              return note === undefined ? sent : sent.then(() => mcpProxyNotice(open.sessionId, note));
+            }).catch(error => {
+              admit();
+              if (reservation.proxy && !reservation.proxyOwned) void releaseProxy(reservation.proxy);
+              rollbackAdmission();
               throw error;
             });
-          } catch (error) {
-            if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
-            rollbackStop();
-            return Promise.reject(error);
           }
-        },
-        close() {
-          return (connectionClosing ??= (async () => {
-            for (const sessionId of [...activities.keys()]) stopSessionActivity(sessionId);
-            closed = true;
-            pendingReady.clear();
-            cleanupSettings();
-            recovery.close();
-            off();
-            listeners.clear();
-            // A proxy still reading the upstream list is stopped now, not left to finish
-            // after this returns. Nothing is awaited before the SDK is closed: a request
-            // queued just before this call must not be dispatched first.
-            for (const { controller } of starting) controller.abort();
-            const stopped = Promise.all([...starting].map(({ done }) => done));
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            const graceful = core.close();
-            try {
-              await Promise.race([
-                graceful,
-                new Promise<void>((resolve) => {
-                  timer = setTimeout(
-                    resolve,
-                    testOptions.closeTimeoutMs ?? 5000,
-                  );
-                  timer.unref();
-                }),
-              ]);
-            } catch {
-              /* force cleanup also runs when graceful close fails */
-            } finally {
-              clearTimeout(timer);
-              await stopped;
-              await Promise.allSettled([...owned].map((t) => t.close()));
-              await Promise.allSettled([...proxies].map((p) => p.close()));
-              owned.clear();
-              proxies.clear();
-              transports.clear();
-              sessionCapabilities.clear();
-              failures.clear();
-              replacements.clear();
-              stops.clear();
-              requests.clear();
-            }
-            // Do not wait indefinitely for an SDK operation stuck outside the transport.
-            void graceful.catch(() => {});
-          })());
-        },
-      };
+          return scope.run({ ...context, request: reservation }, () => core.send(sdkInput)).catch(error => {
+            if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
+            rollbackAdmission();
+            throw error;
+          });
+        } catch (error) {
+          if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
+          rollbackAdmission();
+          return Promise.reject(error);
+        }
+      }
+      function close() {
+        return (connectionClosing ??= (async () => {
+          for (const sessionId of [...activities.keys()]) stopSessionActivity(sessionId);
+          closed = true;
+          for (const transport of steers.keys()) failSteers(transport);
+          pendingReady.clear();
+          cleanupSettings();
+          crash?.close();
+          recovery.close();
+          off();
+          listeners.clear();
+          // A proxy still reading the upstream list is stopped now, not left to finish
+          // after this returns. Nothing is awaited before the SDK is closed: a request
+          // queued just before this call must not be dispatched first.
+          for (const { controller } of starting) controller.abort();
+          const stopped = Promise.allSettled([...admissions]);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const graceful = core.close();
+          try {
+            await Promise.race([
+              Promise.allSettled([graceful, stopped]),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(
+                  resolve,
+                  testOptions.closeTimeoutMs ?? 5000,
+                );
+                timer.unref();
+              }),
+            ]);
+          } catch {
+            /* force cleanup also runs when graceful close fails */
+          } finally {
+            clearTimeout(timer);
+            admissions.clear();
+            starting.clear();
+            await Promise.allSettled([...owned].map((t) => t.close()));
+            await Promise.allSettled([...proxies].map(releaseProxy));
+            opening.clear();
+            unclaimed.clear();
+            owned.clear();
+            proxies.clear();
+            transports.clear();
+            sessionCapabilities.clear();
+            failures.clear();
+            replacements.clear();
+            promptOwners.clear();
+            stops.clear();
+            requests.clear();
+          }
+          // Do not wait indefinitely for an SDK operation stuck outside the transport.
+          void graceful.catch(() => {});
+        })());
+      }
       return connection;
     },
   };

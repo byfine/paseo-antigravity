@@ -48,6 +48,8 @@ test("spawn failure becomes a stream error and cleanup settles", async () => {
   );
   try {
     await assert.rejects(t.stream.readable.getReader().read(), /start official agy/i);
+    assert.equal(t.crashEligibility().failureKind, "spawn");
+    assert.equal(t.crashEligibility().candidate, false);
   } finally {
     await t.close();
   }
@@ -83,6 +85,8 @@ test("browser login text becomes actionable error without opening browser", asyn
   );
   try {
     await assert.rejects(t.stream.readable.getReader().read(), /Sign in with agy/i);
+    assert.equal(t.crashEligibility().failureKind, "auth");
+    assert.equal(t.crashEligibility().candidate, false);
   } finally {
     await t.close();
   }

@@ -9,6 +9,176 @@ const make = () => {
   return w;
 };
 
+const permission = (id: string, toolCallId: string, sessionId = "s") => ({
+  jsonrpc: "2.0" as const, id, method: "session/request_permission", params: {
+    sessionId, toolCall: { toolCallId, name: "run_command", rawInput: { command: "PRIVATE" } },
+    options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_always" }],
+  },
+});
+const selected = (id: string, optionId = "yes") => ({
+  jsonrpc: "2.0" as const, id, result: { outcome: { outcome: "selected", optionId } },
+});
+const toolUpdate = (toolCallId: string, status: string, sessionId = "s") => ({
+  jsonrpc: "2.0" as const, method: "session/update", params: {
+    sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status },
+  },
+});
+
+test("approval commits are instance-bound across ID reuse, even for elicitation and cancel targets", () => {
+  const w = make();
+  const ask = { jsonrpc: "2.0" as const, id: "p", method: "elicitation/create", params: { sessionId: "s" } };
+  assert.equal(w.beginApprovalResponse(ask), undefined);
+  assert.equal(w.beginApprovalResponse(selected("missing")), undefined);
+  w.observe("in", permission("p", "old"), 1);
+  const stale = w.beginApprovalResponse(selected("p"))!;
+  w.observe("in", ask, 2);
+  const commit = w.beginApprovalResponse({ jsonrpc: "2.0", id: "p", result: { action: "accept" } })!;
+  w.observe("out", {jsonrpc: "2.0", method: "session/cancel", params: {sessionId: "s"}}, 3);
+  w.observe("in", { jsonrpc: "2.0", id: 1, result: { stopReason: "cancelled" } }, 4);
+  stale(5);
+  assert.equal(w.crashSnapshot().pendingApprovals, 1);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+  assert.match(w.cancelFailure(53)!, /cancel request/);
+  commit(54);
+  assert.equal(w.cancelFailure(55), undefined);
+  assert.equal(w.crashSnapshot().pendingApprovals, 0);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+  w.observe("in", permission("p", "next"), 56);
+  commit(57);
+  assert.equal(w.crashSnapshot().pendingApprovals, 1);
+  w.observe("out", selected("p", "no"), 58);
+  assert.equal(w.crashSnapshot().pendingApprovals, 0);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+});
+
+test("approved run_command stays unsafe without a tool row or after a synthetic SDK terminal", () => {
+  const w = make();
+  w.observe("in", permission("p", "PRIVATE-A"), 1);
+  const commit = w.beginApprovalResponse(selected("p"))!;
+  const before = w.crashSnapshot();
+  assert.ok(Object.isFrozen(before));
+  assert.equal(before.pendingApprovals, 1);
+  assert.equal(before.approvedPendingOutcome, false);
+  commit(2);
+  const after = w.crashSnapshot();
+  assert.equal(after.pendingApprovals, 0);
+  assert.equal(after.approvedPendingOutcome, true);
+  assert.equal(after.openTools, 0);
+  assert.doesNotMatch(JSON.stringify([before, after]), /PRIVATE|command|yes/);
+  w.observe("in", toolUpdate("PRIVATE-A", "completed", "other"), 3);
+  w.observe("in", toolUpdate("PRIVATE-A", "in_progress"), 4);
+  assert.equal(w.crashSnapshot().openTools, 1);
+  w.finishTool("s", "PRIVATE-A", 5);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.endTurn("turn");
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.observe("in", toolUpdate("PRIVATE-A", "completed"), 6);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+  assert.equal(before.pendingApprovals, 1);
+  assert.equal(after.approvedPendingOutcome, true);
+});
+
+test("only matching live wire outcomes clear each approval, including when a reply beats write completion", () => {
+  const w = make();
+  for (const id of ["one", "two", "three"]) w.observe("in", permission(id, id), 1);
+  w.observe("out", selected("one"), 2);
+  w.observe("out", { jsonrpc: "2.0", id: "two", result: { approved: true } }, 2);
+  const commit = w.beginApprovalResponse(selected("three"))!;
+  w.observe("in", toolUpdate("three", "completed"), 3);
+  commit(4);
+  w.observe("in", toolUpdate("one", "failed"), 5);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.observe("in", toolUpdate("two", "completed"), 6);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+  w.observe("in", permission("p", "old"), 7);
+  const stale = w.beginApprovalResponse(selected("p"))!;
+  w.startTurn("next", 8);
+  stale(9);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.observe("in", toolUpdate("old", "failed"), 10);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+});
+
+test("a restored approval follows the native session across turns until a real terminal", () => {
+  const w = new Watch();
+  w.observe("out", { jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "s" } }, 0);
+  w.observe("in", permission("p", "restored"), 1);
+  w.observe("in", { jsonrpc: "2.0", id: 1, result: {} }, 2);
+  w.startTurn("live", 3);
+  w.observe("out", { jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s" } }, 4);
+  w.beginApprovalResponse(selected("p"))!();
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.startTurn("next", 6);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.observe("in", toolUpdate("restored", "completed"), 7);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+});
+
+test("idle restored approvals survive replay, unrelated terminals and missing tool IDs", () => {
+  const w = new Watch();
+  w.observe("out", { jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "s" } }, 0);
+  w.observe("in", permission("a", "job"), 1);
+  w.observe("out", selected("a"), 2);
+  w.observe("in", toolUpdate("job", "completed"), 3); // replay is not a live outcome
+  w.observe("in", { jsonrpc: "2.0", id: 1, result: {} }, 4);
+  assert.equal(w.crashSnapshot().pendingApprovals, 0);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  assert.equal(w.canContinue("crash"), false);
+  w.observe("in", toolUpdate("job", "cancelled"), 5);
+  w.observe("in", toolUpdate("job", "completed", "other"), 6);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+  w.observe("in", toolUpdate("job", "failed"), 7);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, false);
+  assert.equal(w.canContinue("crash"), true);
+  const missing = permission("b", "unused");
+  w.observe("in", { ...missing, params: { ...missing.params, toolCall: {} } }, 8);
+  w.observe("out", selected("b"), 9);
+  w.observe("in", toolUpdate("unused", "completed"), 10);
+  w.startTurn("new", 11);
+  assert.equal(w.crashSnapshot().approvedPendingOutcome, true);
+});
+
+for (const status of ["pending", "in_progress"]) test(`only explicit live ${status} revives unfinished replay tools`, () => {
+  const w = new Watch();
+  w.observe("out", { jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "s" } }, 0);
+  for (const id of ["active", "retired", "historical"]) w.observe("in", toolUpdate(id, "pending"), 1);
+  w.observe("in", toolUpdate("retired", "completed"), 2);
+  w.observe("in", { jsonrpc: "2.0", id: 1, result: {} }, 3);
+  w.observe("in", toolUpdate("retired", status), 4);
+  w.observe("in", toolUpdate("historical", "completed"), 5);
+  w.observe("in", toolUpdate("historical", status), 6);
+  assert.equal(w.canContinue(), true);
+  w.observe("in", toolUpdate("active", status), 7);
+  assert.equal(w.crashSnapshot().openTools, 1);
+  assert.equal(w.canContinue(), false);
+  w.observe("in", toolUpdate("active", "completed"), 8);
+  w.observe("in", toolUpdate("active", status), 9);
+  assert.equal(w.canContinue(), true);
+});
+
+test("snapshot tracks replay approvals, background work, handoff, Stop and prompt response separately", () => {
+  const w = make();
+  assert.ok(w.handoffPrompt("s", 1, 2, 1));
+  assert.equal(w.crashSnapshot().steerHandoff, true);
+  w.observe("out", {jsonrpc: "2.0", id: 3, method: "session/load", params: {sessionId: "other"}}, 2);
+  w.observe("in", permission("p", "restored", "other"), 3);
+  w.observe("in", { jsonrpc: "2.0", method: "session/update", params: { sessionId: "s",
+    update: { sessionUpdate: "tool_call", name: "run_command", toolCallId: "daemon", rawInput: { IsDaemon: true } } } }, 4);
+  w.requestStop(5);
+  const snap = w.crashSnapshot();
+  assert.equal(snap.replaying, true);
+  assert.equal(snap.pendingApprovals, 1);
+  assert.equal(snap.backgroundTasks, 1);
+  assert.equal(snap.openTools, 0);
+  assert.equal(snap.stopPending, true);
+  assert.equal(snap.canceled, false);
+  assert.equal(snap.responded, false);
+  w.observe("out", {jsonrpc: "2.0", method: "session/cancel", params: {sessionId: "s"}}, 6);
+  w.observe("in", {jsonrpc: "2.0", id: 2, result: {stopReason: "cancelled"}}, 7);
+  assert.equal(w.crashSnapshot().canceled, true);
+  assert.equal(w.crashSnapshot().responded, true);
+});
+
 for (const order of ["sdk-first", "write-first"]) test(`Stop needs SDK acknowledgement AND local cancel write: ${order}`, () => {
   const w = make(), token = w.requestStop(1)!;
   const written = w.beginCancelWrite("s");

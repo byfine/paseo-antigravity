@@ -8,6 +8,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import {
+  CRASH_RECOVERY_DEFAULTS,
+  MAX_RECONNECTS_MAX,
+  MAX_RECONNECTS_MIN,
+  crashRecoverySettings,
+  crashRecoverySettingsSchema,
+  parseMaxReconnects,
+  type CrashRecoverySettings,
   LOCAL_ACTIVITY_DEFAULTS,
   MAX_CONTINUATIONS_MAX,
   MAX_CONTINUATIONS_MIN,
@@ -24,6 +31,8 @@ import {
   type StallRecoverySettings,
 } from "../shared/settings.ts";
 import {
+  createCrashRecoverySettingsStore,
+  type CrashRecoverySettingsState,
   createLocalActivitySettingsStore,
   createRecoverySettingsStore,
   type LocalActivitySettingsHandle,
@@ -35,6 +44,68 @@ import { Watch } from "../server/watch.ts";
 import { Recovery, type RecoveryConfig } from "../server/recovery.ts";
 import type { OwnedTransport } from "../server/transport.ts";
 import { provider } from "../server/provider.ts";
+
+test("crash recovery defaults off and accepts only integer reconnect limits from 1 to 5", () => {
+  assert.equal(crashRecoverySettings.id, "crash-recovery");
+  assert.equal(crashRecoverySettings.scope, "host");
+  assert.equal(crashRecoverySettings.version, 1);
+  assert.deepEqual(CRASH_RECOVERY_DEFAULTS, { enabled: false, maxReconnects: 2 });
+  assert.deepEqual(crashRecoverySettingsSchema.parse({}), CRASH_RECOVERY_DEFAULTS);
+  assert.deepEqual([MAX_RECONNECTS_MIN, MAX_RECONNECTS_MAX], [1, 5]);
+  for (const maxReconnects of [1, 2, 5]) {
+    const values = { enabled: true, maxReconnects };
+    assert.deepEqual(crashRecoverySettingsSchema.parse(values), values);
+    assert.deepEqual(parseMaxReconnects(" " + maxReconnects), { ok: true, value: maxReconnects });
+  }
+  for (const maxReconnects of [0, 6, -1, 1.5, "2", null, NaN]) {
+    assert.throws(() => crashRecoverySettingsSchema.parse({ enabled: true, maxReconnects }));
+  }
+  assert.throws(() => crashRecoverySettingsSchema.parse({ enabled: "true" }));
+  for (const raw of ["0", "6", "-1", "2.5", "", "2e0", "+2"]) assert.equal(parseMaxReconnects(raw).ok, false);
+});
+
+test("invalid crash settings override a stale enabled read; live changes and teardown fail closed", async () => {
+  const on = { status: "ready", revision: "on", values: { enabled: true, maxReconnects: 3 } } as const;
+  const invalid = { status: "invalid", revision: "bad", error: "invalid file" } as const;
+  let emit!: (state: CrashRecoverySettingsState) => void;
+  let stops = 0;
+  let release!: (state: CrashRecoverySettingsState) => void;
+  const gate = new Promise<CrashRecoverySettingsState>(resolve => { release = resolve; });
+  const store = createCrashRecoverySettingsStore({
+    read: () => gate,
+    subscribe(listener) { emit = listener; return () => { stops++; }; },
+  });
+  const seen: CrashRecoverySettings[] = [];
+  store.onChange(() => { throw new Error("isolated"); });
+  store.onChange(next => seen.push(next));
+  assert.deepEqual(store.get(), CRASH_RECOVERY_DEFAULTS);
+  await Promise.resolve();
+  emit(on);
+  emit(invalid);
+  assert.deepEqual(store.get(), CRASH_RECOVERY_DEFAULTS);
+  release(on);
+  assert.deepEqual(await store.ready(), CRASH_RECOVERY_DEFAULTS);
+  emit(on);
+  emit(on);
+  const raised = { enabled: true, maxReconnects: 5 };
+  emit({ ...on, values: raised });
+  assert.deepEqual(await store.ready(), raised);
+  emit({ ...on, values: { enabled: true, maxReconnects: 0 } });
+  assert.deepEqual(store.get(), CRASH_RECOVERY_DEFAULTS);
+  emit(on);
+  store.dispose();
+  store.dispose();
+  emit(on);
+  assert.equal(stops, 1);
+  assert.deepEqual(store.get(), CRASH_RECOVERY_DEFAULTS);
+  assert.deepEqual(seen, [on.values, CRASH_RECOVERY_DEFAULTS, on.values, raised, CRASH_RECOVERY_DEFAULTS,
+    on.values, CRASH_RECOVERY_DEFAULTS]);
+  for (const read of [async () => invalid, async () => { throw new Error("read"); }]) {
+    const failed = createCrashRecoverySettingsStore({ read, subscribe: () => () => {} });
+    assert.deepEqual(await failed.ready(), CRASH_RECOVERY_DEFAULTS);
+    failed.dispose();
+  }
+});
 
 function createMockSettingsHandle(initial: StallRecoverySettingsState) {
   let state = initial;

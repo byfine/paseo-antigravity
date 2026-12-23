@@ -67,7 +67,8 @@ Never let a stale session, timer or subscription affect a different session or h
 | `OVERVIEW.md`, `OVERVIEW.zh-CN.md` | Matching registry listings; no installation commands |
 | `paseo-plugin.json` | Identity, localized listing metadata, assets and compatibility floor |
 | `docs/catalog-discovery.md` | Catalog sharing, launch identity and isolation fallbacks |
-| `docs/sse-stall-recovery.md` | Current recovery policy, safety gates and SDK contracts |
+| `docs/sse-stall-recovery.md` | SSE stall recovery policy, safety gates and SDK contracts |
+| `docs/crash-recovery.md` | ACP exit classification, reconnect and continuation gates, lifecycle and privacy |
 | `docs/acp-stall-recovery.md` | Historical design only; not current recovery policy |
 | `VALIDATION.md` | Evidence, tested versions and remaining manual checks |
 | `TODO.md` | Product direction and outstanding work |
