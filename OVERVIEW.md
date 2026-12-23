@@ -18,7 +18,7 @@ Both providers run the official `agy acp` CLI on top of Paseo's ACP SDK and shar
 
 ## How it works
 
-Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. The original user prompt is never automatically replayed. Only a guarded stall cancellation may start a separate, visible continuation prompt (at most one per stall, up to the configured limit per user round, default 3); disconnects, user Stop and errors do not trigger retries.
+Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. The original user prompt is never automatically replayed. Only a clean SSE stall cancellation or a verified crash reconnect may start a separate, visible continuation under its own safety checks. Stop and ordinary disconnects do not trigger retries.
 
 MCP calls identify their server and tool when the name is unambiguous, and native `call_mcp_tool` wrappers show the actual tool arguments instead of a shell card. Paseo 0.20.3 and later carry this identity into timeline rows and approvals; older hosts retain their existing approval behavior. This changes presentation, not tool execution or permission policy.
 
@@ -43,6 +43,12 @@ Live-update semantics:
 - Lowering the silence timeout keeps the currently accumulated silence window and triggers on the next poll if elapsed silence already meets the new threshold.
 - Parameter changes are edited as a draft with explicit Save changes and Reset defaults (`300s / 3`) actions and revision-conflict protection across clients. If the stored settings file is ever invalid, it is preserved without silent overwrite and can be recovered via Reset to defaults.
 
+### Plugin settings: ACP crash auto-recovery
+
+Off by default. Enable before opening a saved session. A confirmed unexpected ACP exit (code 1) during a live turn can reopen the same native session. Pending approvals, questions, known background work and Stop block reconnect. If a tool or command was running or an approved action has no final result, the plugin only reconnects. Check the outcome before continuing.
+
+When safe, a new turn asks the model to verify completed actions first. This cannot guarantee exactly-once effects. Callers waiting on the original turn see cancellation. Stop remains available during reconnect. Only while enabled, the plugin keeps a recovery copy of the launch configuration in memory, never in logs or on disk. Turning it off clears the copy and aborts pending recovery.
+
 ### Plugin settings: Paseo MCP lazy proxy
 
 `agy >= 1.5.26` already lazy-loads client MCP tools through `call_mcp_tool`. You usually don't need the proxy for discovery, but the wrapper does not enforce each tool's nested schema. The model may send an object (such as `create_agent.settings`) or an array as a JSON string. The proxy can correct these calls and unwrap `call_mcp_tool` around `paseo.tool_call` for approvals, timeline rows and replay.
@@ -58,7 +64,7 @@ Older `agy acp` versions load all session-injected MCP tools eagerly and can sil
 - The proxy runs inside the plugin process, one loopback listener per session with a random secret, and closes with that session. It forwards each call once and never retries.
 - Reaching a deferred tool costs an extra `tool_search` round trip. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers.
 
-### Three recovery gates
+### Three SSE recovery gates
 
 1. Count silence only with one unresolved prompt, no foreground tools, no approvals, no replay and no user Stop. Live thought/text output restarts the window; sleep/clock jumps rebase it. `run_command` background-task output / `IsDaemon`, `invoke_subagent`, `schedule`, `swarm` with `action: "add"` and `swarm_wait` create separate background guards, even when the launcher reports completion. SDK-deferred/steered turns are excluded.
 2. Use public `session.interrupt` → ACP `session/cancel`, retaining the 5-second cancel fallback. Wait for both delivery and the SDK canceled turn with native `cancelled` response, then apply exponential backoff (`2s -> 4s -> 8s`) before sending a new public `session.prompt` (up to the configured limit per user round, default 3). It directs the model to continue from existing tool outputs and disk state without repeating successful writes, commands or external actions. Exhausting `N/N` (default 3/3) stops cleanly. User Stop, a new message or transport failure invalidates pending continuation immediately.
@@ -83,9 +89,10 @@ With one open native prompt, no replay, approval or Stop pending, and negotiated
 - **OS**: macOS, Linux or Windows (Windows cleanup uses a Job Object instead of POSIX process groups).
 - **Paseo**: `>=0.17.3`.
 - **Antigravity CLI**: Official `agy` `>=1.5.15` installed and signed in on the daemon host (`1.5.16` recommended for its upstream subagent approval/question forwarding fix).
-- **Plugin settings (optional)**: Settings → Plugins → Better Paseo Antigravity stores four independent settings documents per daemon host:
+- **Plugin settings (optional)**: Settings → Plugins → Better Paseo Antigravity stores five independent settings documents per daemon host:
   - `usage-quota` (on by default): Shows plan quota in Host → Usage → Plan usage via the official `agy -p /usage --output-format json` command. Changes apply immediately.
   - `stall-recovery` (off by default): Enables SSE stall auto-recovery. Set the silence timeout to `10–3600s` (default `300s`) and retries to `0–10` (default `3`; `0` cancels without continuing). Changes apply immediately.
+  - `crash-recovery` (off by default): Allows `1–5` reconnects per user message (default `2`). Automatic continuations share the limit. A failed reopen is not retried.
   - `local-activity` (off by default): Enables read-only monitoring of local Swarm and teamwork activity. Changes apply immediately.
   - `mcp-lazy-proxy` (off by default): Configures the MCP lazy proxy and its editable direct-tool list. Changes apply only to new or reconnected sessions.
 
@@ -127,7 +134,7 @@ Merge entries like these into your existing configuration (use your own absolute
 
 Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. A renamed ID is a new provider identity.
 
-All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, `usage-quota`, and `local-activity` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+All providers use the same hardened provider implementation and host-level `stall-recovery`, `crash-recovery`, `mcp-lazy-proxy`, `usage-quota`, and `local-activity` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 
 The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Each provider owns a separate usage source and launch cache. Global discovery queries only the main provider. Custom providers report quota when Paseo supplies their session launch, never falling back to the main account when it is absent. The same login may appear and be queried separately under different providers. The custom ACP data-directory guard applies to each source. If a wrapper cannot serve usage, the shared Plan quota toggle disables queries for all entries.
 

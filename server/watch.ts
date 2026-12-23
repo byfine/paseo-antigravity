@@ -1,5 +1,6 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { Activity } from "./activity";
+import type { WatchCrashSnapshot } from "./crash-safety";
 import { BOARD_TOOLS } from "./board-tools";
 import { BackgroundTasks } from "./background-tasks";
 import { relayedSubagentToolCallId } from "./vendor";
@@ -37,6 +38,7 @@ interface Turn {
   userStopped: boolean;
   wireCanceled: boolean;
   replaced: boolean;
+  steerHandoff: boolean;
   text: boolean;
   textSequence: number;
   todo: boolean;
@@ -76,6 +78,12 @@ interface Tool {
   kind?: string;
   turn?: Turn;
 }
+interface Approval {
+  session: string;
+  toolId?: string;
+  deniedOptions?: Set<string>;
+  terminal?: boolean;
+}
 interface Session {
   prompts: Set<Id>;
   tools: Map<string, Tool>;
@@ -83,11 +91,13 @@ interface Session {
   // the SDK presents the first update. Keep only ownership and ordering.
   turnRows: Map<string, { hidden: boolean; foregroundAt?: number }>;
   approvals: Set<Id>;
+  approvedTools: Set<string | undefined>;
   cancelPrompts: Map<Id, number>;
   cancelTools: Map<string, number>;
   cancelApprovals: Map<Id, number>;
   replay: boolean;
   retiredTools: Set<string>;
+  replayUnfinished: Set<string>;
   messages: Map<string, Turn | "retired">;
   turnMessages: string[];
   background: BackgroundTasks;
@@ -128,7 +138,11 @@ export class Watch {
   replaying(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.replay === true;
   }
-  private permissions = new Map<Id, string>();
+  private permissions = new Map<Id, Approval>();
+  private openingApproval = false;
+  // Some SDKs answer out-of-turn forms themselves. A quick decline must not
+  // make a restored session look as though it never required a decision.
+  get sawOpeningApproval() { return this.openingApproval; }
   private stops = new Map<number, PendingStop>();
   turn?: Turn;
   private recoveryDisabled = false;
@@ -163,6 +177,26 @@ export class Watch {
     // Restored permissions count even during replay for Stop admission.
     return {openPrompts, openTools, approvals};
   }
+  /** Copy scalars before SDK teardown can synthesize tool terminals or retire the turn. */
+  crashSnapshot(steerPending = false): WatchCrashSnapshot {
+    const t = this.turn, c = this.counts();
+    let approvedPendingOutcome = false;
+    let pendingApprovals = 0, backgroundTasks = 0, replaying = false, stopPending = this.stops.size > 0;
+    for (const s of this.sessions.values()) {
+      pendingApprovals += s.approvals.size;
+      approvedPendingOutcome ||= s.approvedTools.size > 0;
+      backgroundTasks += s.background.size;
+      replaying ||= s.replay;
+      stopPending ||= !!(s.cancelPrompts.size || s.cancelTools.size || s.cancelApprovals.size);
+    }
+    return Object.freeze({
+      turnId: t?.turnId, nativeSessionId: t?.nativeSessionId, openPrompts: c.openPrompts,
+      pendingApprovals, openTools: c.openTools, backgroundTasks,
+      approvedPendingOutcome, replaying, canceled: !!t?.canceled,
+      stopPending, responded: t?.responseAt !== undefined, replaced: !!t?.replaced,
+      steerHandoff: !!t?.steerHandoff, steerPending,
+    });
+  }
   /** User input invalidates recovery immediately, before SDK admission/dispatch. */
   suspendRecovery() {
     this.recoveryDisabled = true;
@@ -172,7 +206,10 @@ export class Watch {
     return this.stops.size === 0 && [...this.sessions.values()].every(s => !s.replay && !s.background.size &&
       !s.cancelPrompts.size && !s.cancelTools.size && !s.cancelApprovals.size);
   }
-  canContinue() {
+  canContinue(source: "stall" | "crash" = "stall") {
+    // Keep the crash-only outcome fence independent of SSE's normal
+    // end_turn release policy for asynchronous launchers.
+    if (source === "crash" && [...this.sessions.values()].some(s => s.approvedTools.size)) return false;
     const c = this.counts();
     return !this.turn && this.safeWorkState() &&
       c.openPrompts === 0 && c.openTools === 0 && c.approvals === 0;
@@ -219,6 +256,7 @@ export class Watch {
       s.cancelPrompts.delete(fromId);
       s.cancelPrompts.set(toId, cancelAt);
     }
+    this.turn.steerHandoff = true;
     this.turn.trailingText = false;
     this.quietSince = undefined;
     this.activity.resetQuiet(now);
@@ -372,6 +410,7 @@ export class Watch {
     this.stallReported = false;
     this.turn = { turnId, startedAt: now, canceled: false, stopTokens: new Set(),
       userStopTokens: new Set(), userStopped: false, wireCanceled: false, replaced: false,
+      steerHandoff: false,
       text: false, textSequence: 0, todo: false, trailingText: false, resumed: false, compacted: false,
       results: 0, completed: 0, failed: 0 };
   }
@@ -383,11 +422,13 @@ export class Watch {
         tools: new Map(),
         turnRows: new Map(),
         approvals: new Set(),
+        approvedTools: new Set(),
         cancelPrompts: new Map(),
         cancelTools: new Map(),
         cancelApprovals: new Map(),
         replay: false,
         retiredTools: new Set(),
+        replayUnfinished: new Set(),
         messages: new Map(),
         turnMessages: [],
         background: new BackgroundTasks(),
@@ -469,7 +510,33 @@ export class Watch {
     }
     return rebase;
   }
+  /** Capture the request object, not just its reusable JSON-RPC ID. Never retain the answer. */
+  beginApprovalResponse(frame: AcpStreamMessage): ((now?: number) => void) | undefined {
+    if ("method" in frame || !("id" in frame) || frame.id == null) return;
+    const id = frame.id, approval = this.permissions.get(id);
+    if (!approval) return;
+    const result = record("result" in frame ? frame.result : undefined), outcome = record(result.outcome);
+    // An unknown selection cannot prove rejection. Forms are not tool permissions.
+    const approved = approval.deniedOptions && (result.approved === true ||
+      (outcome.outcome === "selected" &&
+        (typeof outcome.optionId !== "string" || !approval.deniedOptions.has(outcome.optionId))));
+    return (now = Date.now()) => {
+      if (this.permissions.get(id) !== approval) return;
+      this.permissions.delete(id);
+      const s = this.session(approval.session);
+      s.approvals.delete(id);
+      s.cancelApprovals.delete(id);
+      // A restored approval can be granted between turns, without a tool row.
+      // An unidentifiable approval stays unresolved for this transport's lifetime.
+      if (approved && !approval.terminal) s.approvedTools.add(approval.toolId);
+      this.reconcileRecovery(now);
+    };
+  }
   observe(direction: "out" | "in", frame: AcpStreamMessage, now: number): void {
+    if (direction === "out" && !("method" in frame)) {
+      this.beginApprovalResponse(frame)?.(now);
+      return;
+    }
     this.observeFrame(direction, frame, now);
     this.reconcileRecovery(now);
   }
@@ -518,15 +585,6 @@ export class Watch {
         for (const id of s.approvals)
           if (!s.cancelApprovals.has(id)) s.cancelApprovals.set(id, now);
       }
-      if (!m.method && id !== undefined) {
-        const session = this.permissions.get(id);
-        if (session) {
-          const s = this.session(session);
-          s.approvals.delete(id);
-          s.cancelApprovals.delete(id);
-          this.permissions.delete(id);
-        }
-      }
       return;
     }
     if (!m.method && id !== undefined) {
@@ -565,6 +623,7 @@ export class Watch {
         sid && id !== undefined) {
       const s = this.session(sid);
       s.approvals.add(id);
+      if (!this.turn && sid === this.sdkSessionId) this.openingApproval = true;
       // Permission requests can be the only frame carrying daemon/launcher input.
       // Retain that safety evidence even if the SDK auto-approves immediately.
       const tool = record(p.toolCall);
@@ -576,17 +635,47 @@ export class Watch {
         s.background.observe(tool.toolCallId, name, tool,
           this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined, kind);
       }
-      this.permissions.set(id, sid);
+      const approval: Approval = { session: sid };
+      if (m.method === "session/request_permission") {
+        if (typeof tool.toolCallId === "string" && tool.toolCallId.trim()) approval.toolId = tool.toolCallId;
+        approval.deniedOptions = new Set();
+        if (Array.isArray(p.options)) for (const option of p.options) {
+          const { kind, optionId } = record(option);
+          if ((kind === "reject_once" || kind === "reject_always") && typeof optionId === "string")
+            approval.deniedOptions.add(optionId);
+        }
+      }
+      this.permissions.set(id, approval);
       if (!s.replay && this.turn?.nativeSessionId === sid)
         this.activity.incoming("permission", now);
     }
     if (m.method !== "session/update" || !sid) return;
     const u = record(p.update),
       s = this.session(sid);
-    // Relayed child tools still own approvals above, but are not parent work.
-    // The SDK excludes their rows, so no timeline completion will call finishTool.
-    if (typeof u.toolCallId === "string" && relayedSubagentToolCallId.test(u.toolCallId) &&
-        (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update")) return;
+    const toolFrame = u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update";
+    const outcome = toolFrame && (u.status === "completed" || u.status === "failed");
+    if (toolFrame && typeof u.toolCallId === "string") {
+      // Wire evidence can arrive before the approval write callback, after SDK
+      // retirement, or in a later turn. Replay and synthetic terminals never count.
+      if (!s.replay && outcome) {
+        s.approvedTools.delete(u.toolCallId);
+        for (const id of s.approvals) {
+          const approval = this.permissions.get(id);
+          if (approval?.session === sid && approval.toolId === u.toolCallId) approval.terminal = true;
+        }
+      }
+      // Relayed children own approvals but have no parent timeline row.
+      if (relayedSubagentToolCallId.test(u.toolCallId)) return;
+      if (outcome || u.status === "cancelled" || u.status === "canceled") {
+        s.replayUnfinished.delete(u.toolCallId);
+      } else if (s.replay && !s.retiredTools.has(u.toolCallId)) {
+        s.replayUnfinished.add(u.toolCallId);
+      } else if (!s.replay && (u.status === "pending" || u.status === "in_progress") &&
+          s.replayUnfinished.delete(u.toolCallId)) {
+        // Only explicit live work may reactivate an unfinished history row.
+        s.retiredTools.delete(u.toolCallId);
+      }
+    }
     const priorTool = typeof u.toolCallId === "string" ? s.tools.get(u.toolCallId) : undefined;
     const name = typeof u.name === "string" ? u.name : priorTool?.name ??
       (typeof u.title === "string" && TRACKED_TITLES.has(u.title) ? u.title : undefined);

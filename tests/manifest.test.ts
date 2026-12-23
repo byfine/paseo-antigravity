@@ -24,6 +24,18 @@ test("English and Simplified Chinese listings have names and descriptions", () =
   }
 });
 
+test("both listings describe opt-in ACP crash recovery and the saved-session boundary", () => {
+  assert.match(manifest.description, /ACP crash auto-recovery for saved sessions.*off by default/);
+  assert.match(manifest.translations["zh-CN"].description, /持久化会话的 ACP 进程崩溃自动重连.*默认关闭/);
+  for (const file of ["OVERVIEW.md", "OVERVIEW.zh-CN.md"]) {
+    const text = readFileSync(join(root, file), "utf8");
+    for (const id of ["usage-quota", "stall-recovery", "crash-recovery", "local-activity", "mcp-lazy-proxy"]) {
+      assert.ok(text.includes("`" + id + "`"), file + ": missing " + id);
+    }
+    assert.match(text, /crash-recovery`.*1–5.*2/);
+  }
+});
+
 test("Paseo compatibility keeps the minimum without an upper bound", () => {
   // Do not exclude newer daemons (such as 0.18.0) without a known API break.
   // Keep 0.17.3 itself supported, not just versions strictly above it.

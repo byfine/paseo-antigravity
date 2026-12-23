@@ -1,5 +1,8 @@
 import type { PluginSettings, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  CRASH_RECOVERY_DEFAULTS,
+  crashRecoverySettingsSchema,
+  type CrashRecoverySettings,
   LOCAL_ACTIVITY_DEFAULTS,
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
@@ -13,6 +16,8 @@ import {
   type usageQuotaSettingsSchema,
 } from "../shared/settings";
 
+export type CrashRecoverySettingsHandle = PluginSettings<typeof crashRecoverySettingsSchema>;
+export type CrashRecoverySettingsState = PluginSettingsState<typeof crashRecoverySettingsSchema>;
 export type StallRecoverySettingsHandle = PluginSettings<typeof stallRecoverySettingsSchema>;
 export type StallRecoverySettingsState = PluginSettingsState<typeof stallRecoverySettingsSchema>;
 export type UsageQuotaSettingsHandle = PluginSettings<typeof usageQuotaSettingsSchema>;
@@ -35,10 +40,13 @@ export interface RecoverySettingsStore {
   dispose(): void;
 }
 
-export interface LocalActivitySettingsStore {
-  get(): LocalActivitySettings;
-  ready(): Promise<LocalActivitySettings>;
-  onChange(listener: (values: LocalActivitySettings) => void): () => void;
+export type LocalActivitySettingsStore = LiveSettingsStore<LocalActivitySettings>;
+export type CrashRecoverySettingsStore = LiveSettingsStore<CrashRecoverySettings>;
+
+interface LiveSettingsStore<T> {
+  get(): T;
+  ready(): Promise<T>;
+  onChange(listener: (values: T) => void): () => void;
   dispose(): void;
 }
 
@@ -308,12 +316,43 @@ export function createUsageSettingsStore(
 export function createLocalActivitySettingsStore(
   handle: LocalActivitySettingsHandle,
 ): LocalActivitySettingsStore {
-  let current: LocalActivitySettings = { ...LOCAL_ACTIVITY_DEFAULTS };
+  return createFailClosedStore<LocalActivitySettingsState, LocalActivitySettings>(
+    handle, LOCAL_ACTIVITY_DEFAULTS,
+    state => state.status === "ready" ? { enabled: state.values.enabled } : LOCAL_ACTIVITY_DEFAULTS,
+    (a, b) => a.enabled === b.enabled,
+  );
+}
+
+export function createCrashRecoverySettingsStore(
+  handle: CrashRecoverySettingsHandle,
+): CrashRecoverySettingsStore {
+  return createFailClosedStore<CrashRecoverySettingsState, CrashRecoverySettings>(
+    handle, CRASH_RECOVERY_DEFAULTS,
+    state => {
+      const parsed = state.status === "ready" && crashRecoverySettingsSchema.safeParse(state.values);
+      return parsed && parsed.success ? parsed.data : CRASH_RECOVERY_DEFAULTS;
+    },
+    (a, b) => a.enabled === b.enabled && a.maxReconnects === b.maxReconnects,
+  );
+}
+
+function createFailClosedStore<State, T>(
+  handle: {
+    read(): Promise<State>;
+    subscribe(listener: (state: State) => void): () => void | Promise<void>;
+  },
+  off: T,
+  decode: (state: State) => T,
+  same: (a: T, b: T) => boolean,
+): LiveSettingsStore<T> {
+  let current = off;
   let disposed = false;
   let receivedUpdate = false;
-  const listeners = new Set<(values: LocalActivitySettings) => void>();
+  const listeners = new Set<(values: T) => void>();
 
-  const notify = (next: LocalActivitySettings) => {
+  const apply = (next: T) => {
+    if (same(current, next)) return;
+    current = next;
     for (const listener of [...listeners]) {
       try {
         listener(next);
@@ -323,37 +362,25 @@ export function createLocalActivitySettingsStore(
     }
   };
 
-  const applyState = (state: LocalActivitySettingsState) => {
-    // Fail safe when the persisted settings file is invalid.
-    const next: LocalActivitySettings =
-      state.status === "ready" ? { enabled: state.values.enabled } : { enabled: false };
-    if (current.enabled === next.enabled) return;
-    current = next;
-    notify(current);
-  };
-
+  // Invalid notifications also supersede any stale, enabled initial read.
   const unsubscribe = handle.subscribe((state) => {
     if (disposed) return;
     receivedUpdate = true;
-    applyState(state);
+    apply(decode(state));
   });
 
   const initialRead = Promise.resolve()
     .then(() => handle.read())
     .then((state) => {
-      if (!disposed && !receivedUpdate) {
-        applyState(state);
-      }
-      return current;
+      if (!disposed && !receivedUpdate) apply(decode(state));
     })
-    .catch(() => current);
+    .catch(() => { /* Stay off unless a newer subscription update won. */ });
 
   return {
-    get() {
+    get: () => current,
+    ready: async () => {
+      await initialRead;
       return current;
-    },
-    ready() {
-      return initialRead;
     },
     onChange(listener) {
       if (disposed) return () => {};
@@ -365,9 +392,10 @@ export function createLocalActivitySettingsStore(
     dispose() {
       if (disposed) return;
       disposed = true;
+      apply(off);
       listeners.clear();
       try {
-        void unsubscribe();
+        void Promise.resolve(unsubscribe()).catch(() => {});
       } catch {
         // Ignore cleanup failures during plugin teardown.
       }

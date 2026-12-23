@@ -1,5 +1,24 @@
 # Better Paseo Antigravity validation
 
+## 0.17.0 release: ACP crash auto-recovery (Issue #13)
+
+[Recovery policy and operator guidance](./docs/crash-recovery.md).
+
+- Local macOS, Node `24.18.0`, pnpm `10.33.2`: `pnpm check` passed server/client type checks, both offline coverage suites, source/runtime boundary checks, cycle and orphan checks, and bilingual manifest tests. `pnpm check:release` and `git diff --check` passed. All skips were Windows-only Job Object checks.
+
+| SDK | Passed | Failed | Skipped | Lines | Branches | Functions | Per-file gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0.17.3` | 1232 | 0 | 11 | 98.99% | 93.62% | 96.90% | 43/43 |
+| `0.22.0` | 1277 | 0 | 11 | 99.03% | 93.74% | 97.07% | 43/43 |
+
+- Review regressions on both SDKs: native `full-access` ID collision with missing, failed or revoked host authorization; confirmed and queued mode changes; a deferred SDK steer followed by `session.closed` before the replacement failure receipt; idle restored approval with and without a real outcome before the next crash; an unfinished replay tool returning to `in_progress`; and an SSE continuation crashing after a rejected wire steer. Both steer scenarios also passed four consecutive focused coverage runs per SDK. The current SDK suite additionally checks the legacy `auto_accept` setting.
+- A coordinator stand-in drives 1,025 failed reopens, checks FIFO eviction of terminal and orphan records, and verifies live-session ownership and late orphan cleanup within the retained window.
+
+- Transport and provider fixtures cover exit/pipe evidence and vetoes, both failure event orders, unresolved commands and approval writes, repeated crashes and exhausted budgets, Stop ordering, failed cleanup, stale-generation events, queued mutations, config and permission drift, history suppression, live output, steer receipts, SSE exclusion, proxy replacement and local activity continuity. The host stand-in checks one terminal per turn, not transparent continuation of an orchestration call.
+- SDK `0.22.0` fixtures distinguish an active form from a load-time question declined by the SDK without an active turn. A separate public-event fixture checks restored question forwarding and stale permission ID rejection. No form answer is synthesized.
+- Mock host settings and real local fixture processes exercise the default and a named provider sharing one switch, invalidation during reconnect, stale initial reads and cleanup. Mock React Native rendering covers both locales, loading, errors, invalid settings, integer bounds, revision conflicts, reload and reset. No running daemon or real settings file was changed.
+- Still unverified for this feature: actual daemon persistence across restart, real-account CLI crashes, desktop/mobile Stop and approval cards, orchestration callers observing the old canceled turn, and Windows process-tree cleanup. Prior release evidence below does not cover these changes.
+
 ## 0.16.1 release: Windows compatibility & helper hardening, long-session cleanup, idle backoff and dual-SDK type checks
 
 - Windows compatibility and Job Object helper hardening (`server/windows-job.ts`, `server/catalog-cache-key.ts`, `server/usage.ts`):
