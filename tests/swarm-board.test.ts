@@ -1514,3 +1514,39 @@ test("readSwarmBoardState invalidates and prunes child transcript cache when chi
   assert.equal(missing?.subagents[0]?.status, "idle");
   assert.equal(cache.children?.has("c-1"), false);
 });
+
+test("readSwarmBoardState settles subagent via system idle notice with trailing response text", async () => {
+  const appDataDir = path.join(TMP_ROOT, "idle-notice-board-app");
+  const sessionId = "idle-notice-board";
+  const rootTranscript = transcriptPath(appDataDir, sessionId);
+
+  await writeFileEnsured(
+    rootTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: '"Verifier"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        content: 'Created the following subagent:\n{"conversationId":"sub-idle-1"}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        content:
+          "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T10:45:24Z sender=system priority=MESSAGE_PRIORITY_HIGH " +
+          "content=Subagent sub-idle-1 has gone idle. This was the subagent's most recent response: PASS\nline 2",
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const snapshot = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snapshot);
+  assert.equal(snapshot.subagents.length, 1);
+  assert.equal(snapshot.subagents[0]?.conversationId, "sub-idle-1");
+  assert.equal(snapshot.subagents[0]?.status, "idle");
+});

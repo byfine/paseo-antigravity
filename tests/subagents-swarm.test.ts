@@ -1799,3 +1799,100 @@ test("readSwarmMembersAndPlan parses phases, desired_state, wake_mode, workspace
   assert.equal(byName.get("m_des_killed")?.phase, "killed");
   assert.equal(byName.get("m_unknown")?.phase, "unknown");
 });
+
+test("idle notice with trailing response summary settles subagent turn without send_message", async (t) => {
+  const ws = await makeWorkspace("idle-notice-response");
+  const events: ActivityObserverEvent[] = [];
+  const obs = createAntigravityActivityObserver(
+    {
+      sessionId: "p-idle-resp",
+      nativeSessionId: "r-idle-resp",
+      cwd: ws.cwd,
+      launch: ws.launch,
+      history: "skip",
+      emit: (e) => events.push(e),
+    },
+    { enabled: () => true, pollIntervalMs: 20 },
+  )!;
+  t.after(() => obs.onClose());
+
+  const rootPath = transcriptFile(ws.appDataDir, "r-idle-resp");
+  await writeJsonl(rootPath, []);
+  await obs.onReady();
+
+  obs.onToolCall(
+    makeToolCall({
+      id: "inv-idle-resp",
+      name: "invoke_subagent",
+      status: "completed",
+      input: { Role: "Verifier" },
+    }),
+  );
+
+  await appendJsonl(transcriptFile(ws.appDataDir, "c-idle-resp"), [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-24T10:45:15Z",
+      content: "PASS",
+    },
+  ]);
+  await appendJsonl(rootPath, [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "invoke_subagent", args: { Role: '"Verifier"' } }],
+    },
+    {
+      step_index: 2,
+      type: "GENERIC",
+      status: "DONE",
+      content: 'Created the following subagent:\n{"conversationId":"c-idle-resp"}',
+    },
+    // Non-matching prefixes and glued suffixes must not settle the turn.
+    {
+      step_index: 3,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-24T10:45:20Z",
+      content: "<SYSTEM_MESSAGE>\n[Message] sender=system content=Note: Subagent c-idle-resp has gone idle.\n</SYSTEM_MESSAGE>",
+    },
+    {
+      step_index: 4,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-24T10:45:21Z",
+      content: "<SYSTEM_MESSAGE>\n[Message] sender=system content=Subagent c-idle-resp has gone idle.extra\n</SYSTEM_MESSAGE>",
+    },
+  ]);
+
+  await waitFor(() =>
+    events.some(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "c-idle-resp" &&
+        e.item.type === "assistant_message" &&
+        e.item.text === "PASS",
+    ),
+  );
+  assert.equal(
+    events.some((e) => e.type === "session.turn" && e.sessionId === "c-idle-resp" && e.state === "completed"),
+    false,
+  );
+
+  // Real agy system idle notice appends the subagent's most recent response (often multiline and truncated before </SYSTEM_MESSAGE>).
+  await appendJsonl(rootPath, [
+    {
+      step_index: 5,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-24T10:45:24Z",
+      content:
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n" +
+        "[Message] timestamp=2026-12-24T10:45:24Z sender=system priority=MESSAGE_PRIORITY_HIGH " +
+        "content=Subagent c-idle-resp has gone idle. This was the subagent's most recent response: PASS\n\nDetails truncated",
+    },
+  ]);
+
+  await waitFor(() =>
+    events.some((e) => e.type === "session.turn" && e.sessionId === "c-idle-resp" && e.state === "completed"),
+  );
+});
