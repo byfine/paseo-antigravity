@@ -1680,10 +1680,9 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   );
   assert.ok(textContent(coordWorkingTree).includes("Swarm · 1/1"));
 
-  // Coordinator-only idle swarm with active subagent falls through to Agents · 1/1 and shows subagent in popover.
-  const subFallbackRenderer = createRenderer();
-  let subFallbackOpened = 0;
-  let subOnlyTree = subFallbackRenderer.render(
+  // Active swarm with only waiting workers shows Swarm · idle and empty-board hint.
+  const idleSwarmRenderer = createRenderer();
+  let idleSwarmTree = idleSwarmRenderer.render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
       layout: surfaceProps.layout,
@@ -1692,22 +1691,20 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
         snapshot: {
           members: [
             { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+            { name: "worker-1", conversationId: "c1", role: "author", phase: "waiting", killed: false },
           ],
           board: [],
           totalBoardCount: 0,
           boardTruncated: false,
-          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
+          subagents: [],
           updatedAt: "2026-12-21T03:00:00Z",
         },
       },
-      onOpenBoard: () => {
-        subFallbackOpened++;
-      },
     }),
   );
-  assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
-  (findAll(subOnlyTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
-  subOnlyTree = subFallbackRenderer.render(
+  assert.ok(textContent(idleSwarmTree).includes("Swarm · idle"));
+  (findAll(idleSwarmTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  idleSwarmTree = idleSwarmRenderer.render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
       layout: surfaceProps.layout,
@@ -1716,29 +1713,46 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
         snapshot: {
           members: [
             { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+            { name: "worker-1", conversationId: "c1", role: "author", phase: "waiting", killed: false },
           ],
           board: [],
           totalBoardCount: 0,
           boardTruncated: false,
-          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
+          subagents: [],
           updatedAt: "2026-12-21T03:00:00Z",
         },
       },
-      onOpenBoard: () => {
-        subFallbackOpened++;
-      },
     }),
   );
-  const subPopText = textContent(subOnlyTree);
-  assert.ok(subPopText.includes("Scout"));
-  assert.ok(!subPopText.includes("coordinator"));
-  const subRow = findAll(subOnlyTree, (n) => n.type === "Pressable").find((n) =>
-    textContent(n.children).includes("Scout"),
-  )!;
-  const subName = findAll(subRow.children, n => n.type === "Text")[0]!;
-  assert.partialDeepStrictEqual(subName.props, { numberOfLines: 1, style: { flex: 1, minWidth: 0 } });
-  (subRow.props.onPress as () => void)();
-  assert.equal(subFallbackOpened, 1);
+  assert.ok(textContent(idleSwarmTree).includes("No board messages yet."));
+
+  // Plain subagents (with or without an idle coordinator) never render a duplicate composer pill.
+  for (const members of [
+    [],
+    [{ name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting" as const, killed: false }],
+  ]) {
+    const subOnlyTree = createRenderer().render(
+      React.createElement(SwarmPillView, {
+        theme: surfaceProps.theme,
+        layout: surfaceProps.layout,
+        event: {
+          status: "active",
+          snapshot: {
+            members,
+            board: [],
+            totalBoardCount: 0,
+            boardTruncated: false,
+            subagents: [
+              { conversationId: "sub1", role: "Scout", status: "running" },
+              { conversationId: "sub2", role: "Checker", status: "idle" },
+            ],
+            updatedAt: "2026-12-21T03:00:00Z",
+          },
+        },
+      }),
+    );
+    assert.equal(subOnlyTree.length, 0);
+  }
 });
 
 test("Swarm board clipping never splits a UTF-16 emoji before the ellipsis", async () => {
