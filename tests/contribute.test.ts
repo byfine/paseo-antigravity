@@ -171,6 +171,7 @@ test("registers configured providers with shared settings and owner-scoped usage
   assert.equal(registration.id, "better-paseo-antigravity");
   assert.equal(registration.label, "Better Paseo Antigravity");
   assert.deepEqual(registration.command, ["agy", "acp", "--disable-telemetry"]);
+  assert.equal((registration as { catalogRefresh?: string }).catalogRefresh, "on_demand");
   assert.equal(typeof registration.connect, "function");
   assert.equal(typeof registration.status, "function");
   assert.equal(typeof registration.getCatalogCacheKey, "function");
@@ -181,6 +182,7 @@ test("registers configured providers with shared settings and owner-scoped usage
     assert.equal(custom.label, `Better Paseo Antigravity (${names[index]})`);
     assert.equal(custom.requiresConfiguration, true);
     assert.deepEqual(custom.command, registration.command);
+    assert.equal((custom as { catalogRefresh?: string }).catalogRefresh, "on_demand");
     assert.equal(typeof custom.connect, "function");
     assert.equal(typeof custom.status, "function");
     assert.equal(typeof custom.getCatalogCacheKey, "function");

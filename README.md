@@ -111,7 +111,7 @@ paseo plugin update better-paseo-antigravity
 
 Ordinary official `agy acp` launches now share Paseo's model/mode/thinking catalog across the global target and workspaces with the same executable, arguments and environment. This reduces repeated discovery sessions and cold starts during background refresh. Custom launch arguments, wrappers and known relative configuration paths conservatively keep per-workspace discovery; actual session working directories are unchanged.
 
-This does not disable periodic refresh or delete historical empty conversations. External login/settings changes and same-path CLI updates still require Refresh or the next background refresh. See [supported launch shapes, fallback rules and tests](./docs/catalog-discovery.md).
+The plugin sets `catalogRefresh: "on_demand"` on both the default and configured custom registrations: on Paseo `>= 0.18.2`, this disables the 30-minute background refresh schedule and persists discovered catalogs on disk (older Paseo `0.17.3` hosts ignore the field and keep background refresh). Historical empty conversations are not deleted automatically; external login/settings changes still require Refresh. See [supported launch shapes, fallback rules and tests](./docs/catalog-discovery.md).
 
 ## Diagnosing a quiet session
 
