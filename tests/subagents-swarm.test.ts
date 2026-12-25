@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, rm, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { readSwarmMembersAndPlan } from "../server/swarm-state";
@@ -2224,4 +2224,164 @@ test("agy system error notice settles fatally stopped subagents and crosses foll
         e.state === "completed",
     ),
   );
+});
+
+function spawnSteps(id: string) {
+  return [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { Role: '"Worker"' } }] },
+    { type: "GENERIC", status: "DONE", content: `Created the following subagent:\n{"conversationId":"${id}"}` },
+  ];
+}
+
+function message(sender: string, seconds: number | null, body: string) {
+  const time = seconds === null ? "" : `timestamp=2026-12-25T10:00:${String(seconds).padStart(2, "0")}Z `;
+  return { type: "SYSTEM_MESSAGE", content: `<SYSTEM_MESSAGE>\n[Message] ${time}sender=${sender}\ncontent=${body}\n</SYSTEM_MESSAGE>` };
+}
+
+function fatal(seconds: number, reason: string) {
+  return message("system", seconds,
+    `The subagent Worker with id "worker" encountered an error and has either stopped or failed to start execution: ${reason}`);
+}
+
+function idle(seconds: number) {
+  return message("system", seconds, "Subagent worker has gone idle.");
+}
+
+const plannerError = { type: "PLANNER_RESPONSE", status: "ERROR", error: "retryable EOF" };
+const done = { type: "PLANNER_RESPONSE", status: "DONE", content: "Recovered" };
+
+async function observeTurns(t: TestContext, history: "skip" | "replay" = "skip") {
+  const ws = await makeWorkspace("turn-boundaries");
+  const root = transcriptFile(ws.appDataDir, "root");
+  const child = transcriptFile(ws.appDataDir, "worker");
+  await writeJsonl(root, []);
+  const trace: string[] = [];
+  const obs = createAntigravityActivityObserver({
+    sessionId: "parent", nativeSessionId: "root", cwd: ws.cwd, launch: ws.launch, history,
+    emit(event) {
+      if (event.sessionId !== "worker") return;
+      if (event.type === "session.turn") {
+        trace.push(`${event.turnId} ${event.state}${event.error ? ": " + event.error.message : ""}`);
+      } else if (event.type === "timeline.item") {
+        const { item } = event;
+        if (item.type === "user_message" || item.type === "assistant_message") trace.push(item.text);
+        if (item.type === "tool_call") trace.push(`${item.id} ${item.status}`);
+      }
+    },
+  }, { enabled: () => true, pollIntervalMs: 60_000 })!;
+  t.after(() => obs.onClose());
+  if (history === "skip") await obs.onReady();
+  await appendJsonl(root, spawnSteps("worker"));
+  // Drive each batch through one full poll, without racing the background timer.
+  return async (parentSteps: unknown[], childSteps: unknown[]) => {
+    if (childSteps.length) await appendJsonl(child, childSteps);
+    if (parentSteps.length) await appendJsonl(root, parentSteps);
+    await obs.onReady();
+    return [...trace];
+  };
+}
+
+for (const mode of ["replay", "live", "undated progress"] as const) {
+  test(`${mode}: progress cannot swallow a fatal turn and its follow-up`, async (t) => {
+    const poll = await observeTurns(t, mode === "replay" ? "replay" : "skip");
+    const progress = message("worker", mode === "undated progress" ? null : 5, "Progress");
+    const trace = await poll(
+      [progress, fatal(10, "quota exhausted")],
+      [plannerError, message("root", 20, "Retry"), done],
+    );
+    const recovered = [
+      "worker:turn:1 started", "worker:turn:1 failed: quota exhausted",
+      "worker:turn:2 started", "Retry", "Recovered",
+    ];
+    if (mode !== "replay") assert.deepEqual(trace, recovered);
+    const settled = mode === "replay" ? trace : await poll([idle(30)], []);
+    assert.deepEqual(settled, [...recovered, "worker:turn:2 completed"]);
+  });
+}
+
+test("each fatal notice crosses only one wake in a three-turn batch", async (t) => {
+  const poll = await observeTurns(t);
+  const trace = await poll(
+    [message("worker", 5, "Progress"), fatal(10, "first"), fatal(30, "second"), idle(50)],
+    [plannerError, message("root", 20, "Retry"), plannerError, message("root", 40, "Again"), done],
+  );
+  assert.deepEqual(trace, [
+    "worker:turn:1 started", "worker:turn:1 failed: first",
+    "worker:turn:2 started", "Retry", "worker:turn:2 failed: second",
+    "worker:turn:3 started", "Again", "Recovered", "worker:turn:3 completed",
+  ]);
+});
+
+for (const source of ["fatal", "idle", "list"] as const) {
+  test(`late ${source} cannot settle a newer wake or interrupt its tool`, async (t) => {
+    const poll = await observeTurns(t);
+    const running = [
+      "worker:turn:1 started", "worker:turn:1 completed",
+      "worker:turn:2 started", "Wake", "worker:call:2:0 running", "Out of order",
+    ];
+    assert.deepEqual(await poll([idle(1)], [
+      { type: "PLANNER_RESPONSE", status: "DONE" },
+      message("root", 20, "Wake"),
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
+      message("root", 5, "Out of order"),
+    ]), running);
+
+    const list = (seconds: number) => [
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }] },
+      {
+        type: "GENERIC", status: "DONE",
+        content: `Completed At: 2026-12-25T10:00:${seconds}Z\nYou have 1 active subagent(s):\n[{"conversationId":"worker","state":"idle"}]`,
+      },
+    ];
+    const late = source === "list" ? list(10) : [source === "fatal" ? fatal(10, "late") : idle(10)];
+    assert.deepEqual(await poll(late, [message("root", 30, "Steer")]), [...running, "Steer"]);
+    const fresh = source === "list" ? list(50) : [idle(50)];
+    assert.deepEqual(await poll(fresh, [
+      { type: "GENERIC", status: "DONE", content: "file contents" }, done,
+    ]), [...running, "Steer", "worker:call:2:0 completed", "Recovered", "worker:turn:2 completed"]);
+  });
+}
+
+test("stale notice must not drain a wake needed by the next valid notice", async (t) => {
+  const poll = await observeTurns(t);
+  await poll([], [message("root", 20, "Wake")]);
+  assert.deepEqual(await poll([idle(10), fatal(25, "stopped")], [message("root", 30, "Retry"), done]), [
+    "worker:turn:1 started", "Wake", "worker:turn:1 failed: stopped",
+    "worker:turn:2 started", "Retry", "Recovered",
+  ]);
+});
+
+test("a timestamped steer during a tool call stays in the same turn", async (t) => {
+  const poll = await observeTurns(t);
+  assert.deepEqual(await poll([message("worker", 5, "Progress")], [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
+    message("root", 20, "Steer"), { type: "GENERIC", status: "DONE", content: "file contents" }, done,
+  ]), [
+    "worker:turn:1 started", "worker:call:0:0 running", "Steer",
+    "worker:call:0:0 completed", "Recovered", "worker:turn:1 completed",
+  ]);
+});
+
+test("ordinary polling resumes an undated mid-turn steer without splitting or dropping it", async (t) => {
+  const poll = await observeTurns(t);
+  assert.deepEqual(await poll([message("worker", 5, "Progress")], [
+    plannerError, message("root", null, "Steer"), done,
+  ]), ["worker:turn:1 started", "Steer", "Recovered", "worker:turn:1 completed"]);
+});
+
+test("strangers and open siblings cannot cross an idle boundary", async (t) => {
+  const poll = await observeTurns(t);
+  assert.deepEqual(await poll([...spawnSteps("sibling"), idle(10)], [
+    plannerError, message("stranger", 20, "Ignore"), message("sibling", 30, "Ignore too"), done,
+  ]), ["worker:turn:1 started", "Recovered", "worker:turn:1 completed"]);
+});
+
+test("a report from an open direct child can wake a failed parent", async (t) => {
+  const poll = await observeTurns(t);
+  assert.deepEqual(await poll([message("worker", 5, "Progress"), fatal(10, "stopped"), idle(30)], [
+    ...spawnSteps("nested"), plannerError, message("nested", 20, "Report"), done,
+  ]), [
+    "worker:turn:1 started", "worker:call:0:0 running", "worker:call:0:0 completed",
+    "worker:turn:1 failed: stopped", "worker:turn:2 started", "Recovered", "worker:turn:2 completed",
+  ]);
 });

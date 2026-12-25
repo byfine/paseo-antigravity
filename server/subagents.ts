@@ -12,7 +12,6 @@ import {
   fileUriToLocalPath,
   genericToolStatus,
   IDLE_NOTICE_RE,
-  isIdleFollowUpStep,
   isNonBlankString,
   isSafeSessionId,
   JsonlFileReader,
@@ -134,6 +133,7 @@ interface AcpInvokeInvocation {
 interface TranscriptOwnerState {
   id: string;
   reader: JsonlFileReader;
+  pendingLines: { lines: string[]; index: number } | null;
   pendingToolCalls: PendingTranscriptToolCall[];
   fallbackStepIndex: number;
   depth: number;
@@ -227,6 +227,15 @@ function isOpenChild(child: ChildState): boolean {
   return child.lifecycle.phase === "idle" || child.lifecycle.phase === "running";
 }
 
+function isStaleNotice(child: ChildState, noticeTimestamp: number | null): boolean {
+  return (
+    child.lifecycle.phase === "running" &&
+    noticeTimestamp !== null &&
+    child.lifecycle.wakeTimestamp !== null &&
+    noticeTimestamp < child.lifecycle.wakeTimestamp
+  );
+}
+
 function isTurnSettled(child: ChildState): boolean {
   return (
     child.lifecycle.phase === "running" &&
@@ -279,6 +288,7 @@ class ActivityGeneration {
     this.rootOwner = {
       id: context.sessionId,
       reader: new JsonlFileReader(appDataDir, context.nativeSessionId),
+      pendingLines: null,
       pendingToolCalls: [],
       fallbackStepIndex: 0,
       depth: 0,
@@ -688,6 +698,7 @@ class ActivityGeneration {
           prompt: member.task,
           cwd: member.workspace ?? this.context.cwd,
           reader: new JsonlFileReader(this.appDataDir, workerId),
+          pendingLines: null,
           pendingToolCalls: [],
           fallbackStepIndex: 0,
           depth: 1,
@@ -760,6 +771,15 @@ class ActivityGeneration {
     this.pollChanged = false;
   }
 
+  private async nextBatch(owner: TranscriptOwnerState) {
+    const pending = owner.pendingLines;
+    if (pending) {
+      owner.pendingLines = null;
+      return pending;
+    }
+    return { lines: await owner.reader.readNewLines(this.controller.signal), index: 0 };
+  }
+
   private async pollOwnersOnce(): Promise<boolean> {
     let progressed = false;
     const owners: TranscriptOwnerState[] = [
@@ -769,21 +789,17 @@ class ActivityGeneration {
     for (const owner of owners) {
       if (!this.isActive()) return progressed;
       if (!this.isOpenOwner(owner.id)) continue;
-      const lines = await owner.reader.readNewLines(this.controller.signal);
+      const { lines, index } = await this.nextBatch(owner);
       if (lines.length === 0) continue;
       progressed = true;
       this.pollChanged = true;
-      await this.processLines(owner, lines);
+      for (let i = index; i < lines.length; i++) {
+        if (!this.isActive() || !this.isOpenOwner(owner.id)) break;
+        const step = parseRawStep(lines[i]!);
+        if (step) await this.processStep(owner, step, { emit: true });
+      }
     }
     return progressed;
-  }
-
-  private async processLines(owner: TranscriptOwnerState, lines: string[]): Promise<void> {
-    for (const line of lines) {
-      if (!this.isActive() || !this.isOpenOwner(owner.id)) return;
-      const step = parseRawStep(line);
-      if (step) await this.processStep(owner, step, { emit: true });
-    }
   }
 
   private isOpenOwner(ownerId: string): boolean {
@@ -925,15 +941,9 @@ class ActivityGeneration {
   ): Promise<void> {
     const target = this.children.get(childId);
     if (!target || target.kind !== "subagent" || !emit || !isOpenChild(target)) return;
-    const crossed = await this.drainChildLines(target, idleTimestamp, failure);
-    if (crossed || target.lifecycle.phase !== "running") return;
-    if (
-      idleTimestamp !== null &&
-      target.lifecycle.wakeTimestamp !== null &&
-      idleTimestamp < target.lifecycle.wakeTimestamp
-    ) {
-      return;
-    }
+    if (isStaleNotice(target, idleTimestamp)) return;
+    const crossed = await this.drainChildLines(target, { idleTimestamp, failure });
+    if (crossed || target.lifecycle.phase !== "running" || isStaleNotice(target, idleTimestamp)) return;
     if (!failure && target.pendingToolCalls.length > 0) return;
     this.settleRunningChild(target, failure);
   }
@@ -957,14 +967,23 @@ class ActivityGeneration {
     if (sentChild.lifecycle.phase === "running") {
       sentChild.lifecycle.parentReceivedMessage = true;
     }
-    await this.drainChildTranscript(sentChild);
+    const msgTimestamp = messageTimestamp(content) ?? parseIsoTimestamp(step.created_at);
+    await this.drainChildLines(sentChild, { progressTimestamp: msgTimestamp });
     if (isTurnSettled(sentChild)) this.finishChildTurn(sentChild, "completed");
     const waking = this.children.get(owner.id);
     if (waking && waking.kind === "subagent" && waking.lifecycle.phase === "idle") {
-      const wakeTimestamp = messageTimestamp(content) ?? parseIsoTimestamp(step.created_at);
-      this.startChildTurn(waking, wakeTimestamp);
+      this.startChildTurn(waking, msgTimestamp);
     }
     return true;
+  }
+
+  private isChildWakeStep(child: ChildState, step: RawTranscriptStep): boolean {
+    if (step.type !== "SYSTEM_MESSAGE" || typeof step.content !== "string") return false;
+    const sender = SENDER_RE.exec(step.content)?.[1];
+    if (!sender || sender === "system") return false;
+    if (this.isAncestorSender(child, sender)) return true;
+    const nested = this.children.get(sender);
+    return nested?.kind === "subagent" && nested.parentId === child.id && isOpenChild(nested);
   }
 
   private isAncestorSender(child: ChildState, senderId: string): boolean {
@@ -986,7 +1005,9 @@ class ActivityGeneration {
       if (childOwner.lifecycle.phase === "idle") {
         this.startChildTurn(childOwner, wakeTimestamp);
       } else if (childOwner.lifecycle.phase === "running" && wakeTimestamp !== null) {
-        childOwner.lifecycle.wakeTimestamp = wakeTimestamp;
+        const existing = childOwner.lifecycle.wakeTimestamp;
+        childOwner.lifecycle.wakeTimestamp = existing === null
+          ? wakeTimestamp : Math.max(existing, wakeTimestamp);
       }
     }
     const body = extractSystemMessageBody(content);
@@ -1260,33 +1281,55 @@ class ActivityGeneration {
   // --- Child transcript draining ---
 
   private async drainChildTranscript(child: ChildState): Promise<void> {
-    await this.drainChildLines(child, null);
+    await this.drainChildLines(child);
   }
 
   private async drainChildLines(
     child: ChildState,
-    idleTimestamp: number | null,
-    failure?: { reason?: string },
+    boundary?:
+      | { progressTimestamp: number | null }
+      | { idleTimestamp: number | null; failure?: { reason?: string } },
   ): Promise<boolean> {
-    if (!isOpenChild(child) || !this.isActive()) return false;
-    let crossed = false;
-    let lines = await child.reader.readNewLines(this.controller.signal);
-    while (lines.length > 0 && this.isActive() && isOpenChild(child)) {
+    while (this.isActive() && isOpenChild(child)) {
+      const { lines, index } = await this.nextBatch(child);
+      if (!lines.length) break;
       this.pollChanged = true;
-      for (const line of lines) {
-        if (!this.isActive() || !isOpenChild(child)) break;
-        const step = parseRawStep(line);
+      for (let i = index; i < lines.length; i++) {
+        if (!this.isActive() || !isOpenChild(child)) return false;
+        const step = parseRawStep(lines[i]!);
         if (!step) continue;
-        if (isIdleFollowUpStep(step, idleTimestamp, crossed)) {
-          this.settleRunningChild(child, failure);
-          crossed = true;
+        let crossed = false;
+        if (boundary && this.isChildWakeStep(child, step)) {
+          const incomingTimestamp = messageTimestamp(step.content) ?? parseIsoTimestamp(step.created_at);
+          if ("progressTimestamp" in boundary) {
+            // A notice may split turns here. Without one, ordinary polling resumes in the same turn.
+            const { progressTimestamp } = boundary;
+            const defer = progressTimestamp !== null && incomingTimestamp !== null
+              ? progressTimestamp < incomingTimestamp
+              : child.lifecycle.phase === "running" && child.lifecycle.sawPlannerResponse;
+            if (defer) {
+              child.pendingLines = { lines, index: i };
+              return false;
+            }
+          } else {
+            const { idleTimestamp, failure } = boundary;
+            if (idleTimestamp !== null && incomingTimestamp !== null && idleTimestamp < incomingTimestamp) {
+              if (!isStaleNotice(child, idleTimestamp)) this.settleRunningChild(child, failure);
+              crossed = true;
+            }
+          }
         }
         await this.processStep(child, step, { emit: true });
+        if (crossed) {
+          // One notice owns at most one transition; later turns may already be in this batch.
+          if (i + 1 < lines.length && this.isActive() && isOpenChild(child)) {
+            child.pendingLines = { lines, index: i + 1 };
+          }
+          return true;
+        }
       }
-      if (!this.isActive() || !isOpenChild(child)) break;
-      lines = await child.reader.readNewLines(this.controller.signal);
     }
-    return crossed;
+    return false;
   }
 
   private async drainChildTree(child: ChildState): Promise<void> {
@@ -1364,6 +1407,7 @@ class ActivityGeneration {
       prompt: invokeInput?.prompt ?? matchedInvocation?.prompt,
       cwd: fileUriToLocalPath(created.workspaceUris?.[0]) ?? parentCwd,
       reader: new JsonlFileReader(this.appDataDir, childId, params.transcriptPath),
+      pendingLines: null,
       pendingToolCalls: [],
       fallbackStepIndex: 0,
       depth: owner.depth + 1,
@@ -1502,6 +1546,7 @@ class ActivityGeneration {
       this.emitEvent({ type: "session.closed", sessionId: child.id }, options);
     }
     child.pendingToolCalls.length = 0;
+    child.pendingLines = null;
     child.reader.retire();
     child.lifecycle = { phase: "closed" };
   }
