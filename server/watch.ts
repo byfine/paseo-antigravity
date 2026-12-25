@@ -88,6 +88,7 @@ interface Session {
   cancelApprovals: Map<Id, number>;
   replay: boolean;
   retiredTools: Set<string>;
+  replayUnfinished: Set<string>;
   messages: Map<string, Turn | "retired">;
   turnMessages: string[];
   background: BackgroundTasks;
@@ -128,7 +129,7 @@ export class Watch {
   replaying(sessionId: string): boolean {
     return this.sessions.get(sessionId)?.replay === true;
   }
-  private permissions = new Map<Id, string>();
+  private permissions = new Map<Id, { session: Session }>();
   private stops = new Map<number, PendingStop>();
   turn?: Turn;
   private recoveryDisabled = false;
@@ -388,6 +389,7 @@ export class Watch {
         cancelApprovals: new Map(),
         replay: false,
         retiredTools: new Set(),
+        replayUnfinished: new Set(),
         messages: new Map(),
         turnMessages: [],
         background: new BackgroundTasks(),
@@ -469,7 +471,25 @@ export class Watch {
     }
     return rebase;
   }
+  /** Bind a pending reply to this request instance, not just its reusable wire ID. */
+  beginApprovalResponse(frame: AcpStreamMessage): ((now?: number) => void) | undefined {
+    if ("method" in frame || !("id" in frame) || frame.id == null) return;
+    const id = frame.id, request = this.permissions.get(id);
+    if (!request) return;
+    return (now = Date.now()) => {
+      if (this.permissions.get(id) !== request) return;
+      this.permissions.delete(id);
+      request.session.approvals.delete(id);
+      request.session.cancelApprovals.delete(id);
+      this.reconcileRecovery(now);
+    };
+  }
   observe(direction: "out" | "in", frame: AcpStreamMessage, now: number): void {
+    // Direct observers report delivered frames. The transport stages replies before writing.
+    if (direction === "out" && !("method" in frame)) {
+      this.beginApprovalResponse(frame)?.(now);
+      return;
+    }
     this.observeFrame(direction, frame, now);
     this.reconcileRecovery(now);
   }
@@ -517,15 +537,6 @@ export class Watch {
         // Restored approvals may have no active prompt or live tool at all.
         for (const id of s.approvals)
           if (!s.cancelApprovals.has(id)) s.cancelApprovals.set(id, now);
-      }
-      if (!m.method && id !== undefined) {
-        const session = this.permissions.get(id);
-        if (session) {
-          const s = this.session(session);
-          s.approvals.delete(id);
-          s.cancelApprovals.delete(id);
-          this.permissions.delete(id);
-        }
       }
       return;
     }
@@ -576,17 +587,27 @@ export class Watch {
         s.background.observe(tool.toolCallId, name, tool,
           this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined, kind);
       }
-      this.permissions.set(id, sid);
+      this.permissions.set(id, { session: s });
       if (!s.replay && this.turn?.nativeSessionId === sid)
         this.activity.incoming("permission", now);
     }
     if (m.method !== "session/update" || !sid) return;
     const u = record(p.update),
       s = this.session(sid);
-    // Relayed child tools still own approvals above, but are not parent work.
-    // The SDK excludes their rows, so no timeline completion will call finishTool.
-    if (typeof u.toolCallId === "string" && relayedSubagentToolCallId.test(u.toolCallId) &&
-        (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update")) return;
+    const toolFrame = u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update";
+    if (toolFrame && typeof u.toolCallId === "string") {
+      // Relayed children own approvals but have no parent timeline row.
+      if (relayedSubagentToolCallId.test(u.toolCallId)) return;
+      if (u.status === "completed" || u.status === "failed" || u.status === "cancelled" || u.status === "canceled") {
+        s.replayUnfinished.delete(u.toolCallId);
+      } else if (s.replay && !s.retiredTools.has(u.toolCallId)) {
+        s.replayUnfinished.add(u.toolCallId);
+      } else if (!s.replay && (u.status === "pending" || u.status === "in_progress") &&
+          s.replayUnfinished.delete(u.toolCallId)) {
+        // Only explicit live work may reactivate an unfinished history row.
+        s.retiredTools.delete(u.toolCallId);
+      }
+    }
     const priorTool = typeof u.toolCallId === "string" ? s.tools.get(u.toolCallId) : undefined;
     const name = typeof u.name === "string" ? u.name : priorTool?.name ??
       (typeof u.title === "string" && TRACKED_TITLES.has(u.title) ? u.title : undefined);
@@ -603,8 +624,7 @@ export class Watch {
     // Live late exit evidence still matters after a background launcher row retired,
     // but retired non-background tool echoes must never manufacture a new guard.
     // Replay is history, never evidence of a currently running daemon/job.
-    if (typeof u.toolCallId === "string" &&
-        (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") &&
+    if (toolFrame && typeof u.toolCallId === "string" &&
         (!s.retiredTools.has(u.toolCallId) || s.background.has(u.toolCallId))) {
       s.background.observe(u.toolCallId, name, u,
         this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined, kind);

@@ -11,8 +11,10 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 // Paseo snapshots registrations synchronously on startup. Its settings API is
-// async and cannot supply IDs in time. Leave all launch resolution to the host.
-export function configuredProviderIds(home = process.env.PASEO_HOME ?? "~/.paseo"): string[] {
+// async and cannot supply IDs and labels in time. Leave launch resolution to the host.
+export function configuredProviders(home = process.env.PASEO_HOME ?? "~/.paseo") {
+  // Always register the main provider first, even without a usable config.
+  const providers = new Map<string, string | undefined>([[DEFAULT_PROVIDER_ID, undefined]]);
   const directory = home === "~" || home.startsWith("~/")
     ? join(homedir(), home.slice(2))
     : resolve(home);
@@ -25,14 +27,14 @@ export function configuredProviderIds(home = process.env.PASEO_HOME ?? "~/.paseo
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       console.warn("Antigravity: cannot read Paseo configuration; only the main provider is registered.");
     }
-    return [];
+    return providers;
   }
-  if (!record(config) || !record(config.agents) || !record(config.agents.providers)) return [];
-  return Object.entries(config.agents.providers)
-    .filter(([id, entry]) =>
-      id !== DEFAULT_PROVIDER_ID && isOwnedProviderId(id) &&
-      record(entry) && !Object.hasOwn(entry, "extends") && entry.enabled !== false,
-    )
-    .map(([id]) => id)
-    .sort();
+  if (!record(config) || !record(config.agents) || !record(config.agents.providers)) return providers;
+  const entries = config.agents.providers;
+  for (const id of Object.keys(entries).filter(isOwnedProviderId).sort()) {
+    const entry = entries[id];
+    if (!record(entry) || Object.hasOwn(entry, "extends") || entry.enabled === false) continue;
+    providers.set(id, typeof entry.label === "string" ? entry.label.trim() || undefined : undefined);
+  }
+  return providers;
 }

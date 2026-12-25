@@ -1,5 +1,42 @@
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
+### Removed
+
+- Remove ACP crash auto-recovery, session reconstruction and the associated settings UI (#13). Existing `crash-recovery` documents are left untouched and ignored. After an unexpected CLI exit, review the reported cause and reopen a saved session manually in Paseo. The plugin never resends the original prompt.
+
+### Fixed
+
+- Reject same-ID session opens while an earlier open or close is pending, with or without the MCP proxy. Late close and failure events from the old transport no longer disrupt a reopened session or its wire steers.
+- Settle each pending wire steer once if its transport exits or is replaced. Duplicate submissions share a pending receipt on the same transport. Provider shutdown releases callers without late receipts, and old transport diagnostics cannot overwrite a reopened session's failure.
+- Preserve SDK replacement failure receipts delivered after `session.closed`.
+- Reactivate unfinished history tools only on explicit live `pending` or `in_progress` updates so Stop and SSE stall recovery account for active work without reviving completed tools.
+- Keep permission and form requests protected until their reply is successfully written to stdin. Late callbacks cannot release a newer request with the same JSON-RPC ID.
+- Recognize system idle notices with a trailing response summary in local subagent tracking and Swarm Board (#34).
+- Show the Swarm composer pill only for Swarm activity, not standalone subagents. Stopped or killed workers alone no longer keep it visible; waiting workers still show `Swarm · idle` (#33).
+
+### Changed
+
+- Request on-demand catalog refresh for default and custom providers (#31). Paseo `>=0.18.2` skips scheduled probes; cache misses, manual Refresh and detected executable changes can still trigger discovery. Paseo `0.17.3` keeps its existing schedule.
+- Clarify session ownership and compatibility exit criteria. Local activity, Swarm Board and its composer integration, and SSE stall recovery are maintenance-only. SSE recovery remains opt-in and requires clean cancellation on the same healthy transport.
+
+## [0.17.0] - 2026-12-23
+
+### Added
+
+- Add opt-in ACP crash auto-recovery (`crash-recovery` host setting, off by default, max reconnects `1–5`, default `2`) for persisted sessions after confirmed unexpected `agy acp` exit code `1` during an active turn (#13).
+- Separate reconnect eligibility from automatic continuation eligibility: running tools, approved calls without a confirmed wire terminal (including idle restored approvals), and restored load-time approvals reconnect cleanly without automatic continuation so users can verify side effects first.
+- Isolate reconnect generations via internal SDK session IDs, generation-scoped permission IDs, and anonymous fallback message ID prefixes while keeping the host session ID, native persistence, local-activity observer continuity, and Stop reachability intact.
+- Add bilingual Settings UI for ACP crash auto-recovery with fail-closed store invalidation and document the full policy in `docs/crash-recovery.md`.
+
+### Fixed
+
+- Guarantee one `session.prompt_result` receipt per accepted wire steer when the CLI exits or its transport is replaced while the provider remains open.
+- Preserve host-authorized permission modes across reconnects so ACP wire snapshots or legacy `auto_accept` settings cannot escalate into `full-access` without explicit host authorization.
+- Preserve deferred-turn replacement `session.prompt_result` receipts across post-reconnect SDK session retirement.
+- Distinguish unfinished replay tools that return to `pending`/`in_progress` after `session/load` from confirmed terminal tool echoes, and preserve SSE continuation turn ownership across rejected wire steers so SSE and crash recovery remain mutually exclusive.
+
 ## [0.16.1] - 2026-12-22
 
 ### Added

@@ -67,6 +67,20 @@ function open(requestId: string, sessionId: string, scenario: string, restore = 
   };
 }
 
+test("plain opens reserve the session ID until ready, not just until SDK admission", {timeout: 10000}, async () => {
+  const h = await setup();
+  try {
+    const ready = new Promise<void>(resolve => h.c.onEvent(e => {
+      if (e.type === "session.ready" && e.requestId === "one") resolve();
+    }));
+    await h.c.send(open("one", "s", ""));
+    await assert.rejects(h.c.send(open("two", "s", "")), /Session already exists: s/);
+    // A rejected duplicate takes neither a request ID nor another session's slot.
+    assert.equal((await h.send(open("two", "other", ""))).type, "session.ready");
+    await ready;
+  } finally { await h.c.close(); }
+});
+
 test("session-list cwd is only a filter, including a deleted directory", {timeout: 10000}, async () => {
   const removed = mkdtempSync(join(tmpdir(), "agy-deleted-list-"));
   rmSync(removed, {recursive: true});

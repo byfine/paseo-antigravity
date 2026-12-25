@@ -17,6 +17,8 @@ type MockMcpState = SettingsState<typeof mcpLazyProxySettingsSchema>;
 type MockLocalActivityState = SettingsState<typeof localActivitySettingsSchema>;
 interface ClientHarness {
   settingsState: MockRecoveryState;
+  settingsReads?: string[];
+  legacyCrashState?: unknown;
   usageSettingsState?: MockUsageState;
   // Defaults to ready and off: one extra switch after the other two sections.
   mcpSettingsState?: MockMcpState;
@@ -122,6 +124,8 @@ registerHooks({
           }
           export function useSettings(definition) {
             const harness = globalThis.__paseoClientTestHarness;
+            harness.settingsReads?.push(definition.id);
+            if (definition?.id === "crash-recovery") return harness.legacyCrashState;
             if (definition?.id === "usage-quota") {
               return harness.usageSettingsState ?? {
                 status: "ready",
@@ -493,6 +497,57 @@ test("client entry registers settings screen, swarm board panel, and optional co
   ]);
   await cleanupCurrent();
   assert.equal(removed, 5);
+});
+
+test("legacy crash-recovery documents never appear or interfere with the four settings toggles", async (t) => {
+  const { PluginSettingsScreen } = (await import(SETTINGS_SCREEN_PATH)) as {
+    PluginSettingsScreen: SettingsScreenComponent;
+  };
+  t.after(() => { delete g.__paseoClientTestHarness; });
+  for (const legacyCrashState of [
+    { status: "ready", version: 1, values: { enabled: true, maxReconnects: 2 } },
+    { status: "invalid", version: 1, error: "Invalid enabled value" },
+    { status: "invalid", version: 2, error: "Unsupported schema version" },
+  ]) {
+    const settingsReads: string[] = [];
+    const writes: unknown[] = [];
+    function ready<T>(id: string, values: T) {
+      return {
+        status: "ready" as const, revision: id + "-rev", values, saving: false, saveError: null,
+        save: async (next: T, revision: string) => {
+          writes.push([id, next, revision]);
+          return true;
+        },
+        reset: async () => true,
+        reload: async () => {},
+      };
+    }
+    g.__paseoClientTestHarness = {
+      locale: "en", toasts: [], settingsReads, legacyCrashState,
+      usageSettingsState: ready("usage-quota", { enabled: false }),
+      settingsState: ready("stall-recovery", { enabled: true, stallTimeoutSeconds: 45, maxContinuations: 1 }),
+      mcpSettingsState: ready("mcp-lazy-proxy", { enabled: true, directTools: ["list_agents"] }),
+      localActivitySettingsState: ready("local-activity", { enabled: true }),
+    };
+    const tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+    assert.deepEqual(new Set(settingsReads), new Set([
+      "usage-quota", "stall-recovery", "mcp-lazy-proxy", "local-activity",
+    ]));
+    assert.deepEqual(findAll(tree, n => n.type === "SettingsSection").map(n => n.props.title), [
+      "Plan quota usage", "SSE stall auto-recovery", "Paseo MCP lazy proxy", "Local activity monitor",
+    ]);
+    const switches = findAll(tree, n => n.type === "SettingsSwitch");
+    assert.deepEqual(switches.map(n => n.props.value), [false, true, true, true]);
+    for (const { props } of switches) {
+      (props.onValueChange as (value: boolean) => void)(!props.value);
+    }
+    assert.deepEqual(writes, [
+      ["usage-quota", { enabled: true }, "usage-quota-rev"],
+      ["stall-recovery", { enabled: false, stallTimeoutSeconds: 45, maxContinuations: 1 }, "stall-recovery-rev"],
+      ["mcp-lazy-proxy", { enabled: false, directTools: ["list_agents"] }, "mcp-lazy-proxy-rev"],
+      ["local-activity", { enabled: false }, "local-activity-rev"],
+    ]);
+  }
 });
 
 test("settings screen renders loading, error, and invalid states including reset failure feedback", async () => {
@@ -1517,6 +1572,24 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   (openBtn.props.onPress as () => void)();
   assert.equal(opened, 3);
 
+  // Stopped workers are still listed on the board, but cannot keep the pill alive.
+  const stopped = { name: "worker", conversationId: "c1", phase: "stopped", killed: false };
+  for (const members of [
+    [stopped],
+    [
+      stopped,
+      { name: "coordinator", conversationId: "c0", phase: "waiting", killed: false },
+      { name: "former", conversationId: "c2", phase: "killed", killed: true },
+    ],
+  ]) {
+    const tree = createRenderer().render(React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: { status: "active", snapshot: { ...activeEvent.snapshot, members } },
+    }));
+    assert.equal(tree.length, 0);
+  }
+
   // Coordinator-only idle swarm hides stale pill; coordinator working stays visible.
   for (const coordinator of [
     { name: "coordinator" },
@@ -1560,10 +1633,9 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   );
   assert.ok(textContent(coordWorkingTree).includes("Swarm · 1/1"));
 
-  // Coordinator-only idle swarm with active subagent falls through to Agents · 1/1 and shows subagent in popover.
-  const subFallbackRenderer = createRenderer();
-  let subFallbackOpened = 0;
-  let subOnlyTree = subFallbackRenderer.render(
+  // Active swarm with only waiting workers shows Swarm · idle and empty-board hint.
+  const idleSwarmRenderer = createRenderer();
+  let idleSwarmTree = idleSwarmRenderer.render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
       layout: surfaceProps.layout,
@@ -1572,22 +1644,20 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
         snapshot: {
           members: [
             { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+            { name: "worker-1", conversationId: "c1", role: "author", phase: "waiting", killed: false },
           ],
           board: [],
           totalBoardCount: 0,
           boardTruncated: false,
-          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
+          subagents: [],
           updatedAt: "2026-12-21T03:00:00Z",
         },
       },
-      onOpenBoard: () => {
-        subFallbackOpened++;
-      },
     }),
   );
-  assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
-  (findAll(subOnlyTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
-  subOnlyTree = subFallbackRenderer.render(
+  assert.ok(textContent(idleSwarmTree).includes("Swarm · idle"));
+  (findAll(idleSwarmTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  idleSwarmTree = idleSwarmRenderer.render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
       layout: surfaceProps.layout,
@@ -1596,29 +1666,46 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
         snapshot: {
           members: [
             { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+            { name: "worker-1", conversationId: "c1", role: "author", phase: "waiting", killed: false },
           ],
           board: [],
           totalBoardCount: 0,
           boardTruncated: false,
-          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
+          subagents: [],
           updatedAt: "2026-12-21T03:00:00Z",
         },
       },
-      onOpenBoard: () => {
-        subFallbackOpened++;
-      },
     }),
   );
-  const subPopText = textContent(subOnlyTree);
-  assert.ok(subPopText.includes("Scout"));
-  assert.ok(!subPopText.includes("coordinator"));
-  const subRow = findAll(subOnlyTree, (n) => n.type === "Pressable").find((n) =>
-    textContent(n.children).includes("Scout"),
-  )!;
-  const subName = findAll(subRow.children, n => n.type === "Text")[0]!;
-  assert.partialDeepStrictEqual(subName.props, { numberOfLines: 1, style: { flex: 1, minWidth: 0 } });
-  (subRow.props.onPress as () => void)();
-  assert.equal(subFallbackOpened, 1);
+  assert.ok(textContent(idleSwarmTree).includes("No board messages yet."));
+
+  // Plain subagents (with or without an idle coordinator) never render a duplicate composer pill.
+  for (const members of [
+    [],
+    [{ name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting" as const, killed: false }],
+  ]) {
+    const subOnlyTree = createRenderer().render(
+      React.createElement(SwarmPillView, {
+        theme: surfaceProps.theme,
+        layout: surfaceProps.layout,
+        event: {
+          status: "active",
+          snapshot: {
+            members,
+            board: [],
+            totalBoardCount: 0,
+            boardTruncated: false,
+            subagents: [
+              { conversationId: "sub1", role: "Scout", status: "running" },
+              { conversationId: "sub2", role: "Checker", status: "idle" },
+            ],
+            updatedAt: "2026-12-21T03:00:00Z",
+          },
+        },
+      }),
+    );
+    assert.equal(subOnlyTree.length, 0);
+  }
 });
 
 test("Swarm board clipping never splits a UTF-16 emoji before the ellipsis", async () => {

@@ -108,9 +108,11 @@ paseo plugin update better-paseo-antigravity
 
 ## Shared catalog discovery
 
-Ordinary official `agy acp` launches now share Paseo's model/mode/thinking catalog across the global target and workspaces with the same executable, arguments and environment. This reduces repeated discovery sessions and cold starts during background refresh. Custom launch arguments, wrappers and known relative configuration paths conservatively keep per-workspace discovery; actual session working directories are unchanged.
+Ordinary official `agy acp` launches share Paseo's model, mode and thinking catalog across the global target and workspaces with the same executable, arguments and environment. Custom arguments, wrappers and relative configuration paths can keep discovery per workspace. Session working directories are unchanged.
 
-This does not disable periodic refresh or delete historical empty conversations. External login/settings changes and same-path CLI updates still require Refresh or the next background refresh. See [supported launch shapes, fallback rules and tests](./docs/catalog-discovery.md).
+The default and configured custom providers request `catalogRefresh: "on_demand"`. Paseo `>=0.18.2` caches catalogs on disk and skips the 30-minute background timer. Paseo `0.17.3` ignores this field and keeps its background schedule.
+
+A cache miss, manual Refresh or a detected change to the CLI binary can still trigger a probe and leave an empty conversation. Use Refresh after external login or settings changes, or if the CLI behind an unchanged wrapper changes. Existing conversations are not deleted. See [catalog discovery and fallback rules](./docs/catalog-discovery.md).
 
 ## Diagnosing a quiet session
 
@@ -158,7 +160,7 @@ Background guards have two scopes. Ordinary non-daemon background `run_command`,
 
 Add as many entries as needed under `agents.providers` using `better-paseo-antigravity-<name>`. Start the name with a lowercase ASCII letter or digit and use only lowercase ASCII letters, digits and hyphens. No numbered slots are required. Reserve this prefix for this plugin. The main provider remains `better-paseo-antigravity`.
 
-At startup or plugin reload the server reads and parses `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) locally. Discovery uses only provider IDs, `enabled` and `extends`; it does not persist, log or transmit the file contents. Paseo still resolves commands and environments. If the file is missing, unreadable or invalid JSON, the plugin registers only its main provider.
+At startup or plugin reload the server reads and parses `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) locally. Discovery uses only provider IDs, `label`, `enabled` and `extends`; it does not persist, log or transmit the file contents. Paseo still resolves commands and environments. If the file is missing, unreadable or invalid JSON, the plugin registers only its main provider.
 
 Merge entries like these into your existing configuration (use your own absolute paths):
 
@@ -182,7 +184,7 @@ Merge entries like these into your existing configuration (use your own absolute
 }
 ```
 
-Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. A renamed ID is a new provider identity.
+Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. After changing `label` for the main provider or a custom provider, run `paseo plugin reload` to update `sourceLabel` in the Usage view. A renamed ID is a new provider identity.
 
 All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, `usage-quota`, and `local-activity` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 
@@ -229,6 +231,9 @@ Costs and limits:
 
 ## Known Boundaries
 
+- If `agy acp` exits unexpectedly, the plugin reports the available cause (such as an exit code, signal or transport error). It does not restart the CLI, rebuild the session or resend your original prompt. If the session was saved, reopen it manually in Paseo and check what completed before continuing.
+- Optional SSE stall recovery can continue only on the same healthy connection after a clean cancellation. It sends a separate, visible continuation prompt at most once per stall, up to the configured limit per user round (default 3). Disconnects, user Stop, errors and non-`cancelled` endings cannot trigger continuation.
+- The `local-activity` monitor, Swarm Board and composer preview are read-only. They cannot send messages, assign tasks or control agents.
 - Earlier than `agy 1.5.15` is unsupported; provider status and each new connection check the minimum version. `1.5.16` is recommended for its upstream subagent approval/question forwarding fix, but is not required.
 - The provider sends `antigravity.systemPrompt.append` only on `session/new` because `agy` persists it and stacks repeated appends on `session/load`. Resumed or externally imported sessions keep their persisted prompt; later `daemon.appendSystemPrompt` or prompt-plugin changes apply only to new sessions.
 - Full access is an SDK auto-approval mode backed by native default, not native Auto. Ambiguous allow options (including repeated allow_always kinds) fall back to manual approval. Ordinary tool permission replies do not provide a general free-text answer channel; concurrent tool approvals sharing a toolCallId may collide. Steering can target an eligible open native prompt or an SDK-deferred turn (see below).
@@ -237,7 +242,6 @@ Costs and limits:
 - Commands remain executable. Explicit classification is preserved; when ACP omits it, known built-in names default to commands and other names to skills, enabling inline `/` skill completion just like Paseo's built-in Antigravity provider.
 - Does not create a custom OAuth flow, model-service proxy, or credential store; sign in using the official `agy` CLI on the host. The optional MCP lazy proxy creates per-session loopback HTTP listeners for Paseo tool calls only; upstream session headers stay in memory and are not logged or persisted.
 - Never reads private Antigravity SQLite databases or inboxes. Raw transcript observation is off by default and limited to the opt-in local activity monitor below.
-- Never blindly replays the original user prompt. Only guarded SSE-stall cancellation can produce a distinct anti-duplication continuation (at most one per stall, up to the configured limit per user round, default 3); disconnects, user Stop, errors and non-`cancelled` endings cannot.
 - Existing notices remain in timeline history. Recovery adds explicit lifecycle notices, not periodic waiting reminders. Its output and terminal events use the SDK's normal timeline/turn machinery; real desktop/mobile UI validation remains pending.
 - The Paseo MCP lazy proxy changes tool discovery and can normalize stringified containers. It does not validate the whole schema, guess ambiguous types or decode doubly encoded values. Reconnect to pick up new normalization rules. Third-party MCP servers are unaffected.
 - `agy 1.5.20` offers only one-time approval for MCP calls, so lasting-approval behavior behind `tool_call` could only be covered by mock tests. A maintainer-run read-only smoke test on Paseo `0.19.1` and `agy 1.5.24` completed `tool_search` then `list_profiles` in native `auto` mode, with two user-reported approvals and the real tool name in the timeline. This does not validate every settings interaction, approval-card fields/buttons, resumed history, or mobile rendering; see `VALIDATION.md`.
@@ -248,13 +252,14 @@ Costs and limits:
 ## Native wire steer and swarm background guards
 
 - Native `delivery: "steer"` requires one open wire `session/prompt`, no replay, pending approvals or Stop, and negotiated `prompt.steer` plus `prompt.message` or `prompt.command` as appropriate. Images also require `prompt.image`. Unsupported blocks, schema requests, missing capabilities and deferred turns without an open prompt go through the SDK.
+- Each accepted wire steer gets one `session.prompt_result` while the provider remains open. Reusing a pending `clientMessageId` on the same transport waits for the original receipt without sending another prompt. Transport exit or replacement fails outstanding steers; provider shutdown releases callers without publishing late receipts.
 - Steers serialize within the original turn. Only a clean predecessor `end_turn` transfers ownership. A 5-second receipt timeout does not end the turn: the transport allows another 5 seconds to reconcile the replies, then closes if ownership is still unknown. Stop keeps its original cancellation deadline across handoffs.
 - Among board tools, only `swarm` with `action: "add"` and `swarm_wait` create turn-scoped background guards. Posting or reading messages does not keep stall recovery disabled after the call finishes. Native board cards in parent and child timelines show only bounded metadata, counts and fixed failure text, never message bodies, briefs or raw JSON. Native board approval arguments are filtered to the same metadata before the SDK receives them; approval does not preview the message body or brief. This filter does not apply to same-named MCP tools.
 
 ## Local activity monitor (opt-in)
 
 - Off by default in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). The daemon reads only `transcript.jsonl` and `.system_generated/swarm/` for this plugin's own local sessions and their native children. It never writes these files, disables native subagents or reroutes their work. Wrapped and remote sessions are excluded. Persisted sessions require a known directory for the registered provider; the plugin does not guess a default account.
-- On hosts with `session.subsession`, `invoke_subagent` and Swarm workers appear as native children with worktree directories and redacted `define_subagent.SystemPrompt`. The Swarm Board agent panel shows current members, tasks, subagents and recent posts via `antigravity.swarm.watch`. Unlike the redacted ACP tool cards, this view can show actual board messages. The optional composer pill previews activity; opening the panel requires host layout support.
+- On hosts with `session.subsession`, `invoke_subagent` and Swarm workers appear as native children with worktree directories and redacted `define_subagent.SystemPrompt`. The Swarm Board agent panel shows current members, tasks, subagents and recent posts via `antigravity.swarm.watch`. Unlike the redacted ACP tool cards, this view can show actual board messages. The optional composer pill shows Swarm activity only. Waiting workers show `Swarm · idle`; stopped or killed workers alone do not keep the pill visible. Plain subagents appear in Paseo's native Subagents pill only on hosts that support it. Opening the panel requires host layout support.
 - Turning the switch off stops collection and closes observed children. Re-enabling reads current state and establishes fresh transcript offsets at EOF. It does not replay missed transcript entries. The current board can still contain older posts, and previously published timeline items are not erased.
 - Unchanged idle workers and board snapshots back off to a 3-second polling interval. Tool and turn events reset worker polling; settings and session registration changes wake the board. With settings notifications, a disabled board waits without polling.
 - The composer pill skips subscribing on tabs owned by other providers (via feature-detected `useAgent`) and shares a single subscription with its popover; the server backs off foreign providers (`10s`) and refreshes cached targets periodically (`5s`).

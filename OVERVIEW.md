@@ -1,6 +1,6 @@
 # Better Paseo Antigravity
 
-A stability and reliability enhancement over Paseo's built-in Antigravity ACP provider. Better Paseo Antigravity wraps the same official, locally signed-in `agy acp` CLI through Paseo's official ACP SDK, focusing on fixing transport, lifecycle, cancellation, and state-tracking bugs that occur in long coding sessions—without feature bloat, modifying your CLI login, touching private session databases, or diverging from the official protocol.
+A Paseo provider for the official Antigravity CLI (agy acp) focused on long-session stability, with native wire steer, bounded cleanup and clear exit diagnostics. Plan quota reporting via agy -p /usage is on by default. SSE stall recovery, the Paseo MCP lazy proxy and read-only local activity monitoring with Swarm Board are off by default.
 
 ## Comparison with the built-in Antigravity ACP provider
 
@@ -18,7 +18,9 @@ Both providers run the official `agy acp` CLI on top of Paseo's ACP SDK and shar
 
 ## How it works
 
-Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. The original user prompt is never automatically replayed. Only a guarded stall cancellation may start a separate, visible continuation prompt (at most one per stall, up to the configured limit per user round, default 3); disconnects, user Stop and errors do not trigger retries.
+Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. If `agy acp` exits unexpectedly, the plugin reports the available cause. Manually reopen a saved session in Paseo and check what completed before continuing. The plugin never resends your original prompt.
+
+Optional SSE stall recovery requires a clean cancellation on the same healthy connection. It can send a separate, visible continuation prompt at most once per stall, up to the configured limit per user round (default 3). Disconnects, user Stop and errors do not trigger retries.
 
 MCP calls identify their server and tool when the name is unambiguous, and native `call_mcp_tool` wrappers show the actual tool arguments instead of a shell card. Paseo 0.20.3 and later carry this identity into timeline rows and approvals; older hosts retain their existing approval behavior. This changes presentation, not tool execution or permission policy.
 
@@ -72,7 +74,7 @@ A completed launcher is not a completed background job. Ordinary non-daemon back
 
 `local-activity` is off by default. When enabled, the daemon reads only `transcript.jsonl` and `.system_generated/swarm/` for local sessions owned by this plugin and their native children. No files are modified and no native agents are disabled or redirected. Wrapped and remote sessions are excluded. Persistence fallback requires a known directory for that registered provider.
 
-Supported hosts show native child sessions, a Swarm Board agent panel with members, tasks and recent posts, and an optional composer pill with a shared preview. The board can show message text; ACP board tool cards expose only bounded metadata. Turning monitoring off stops collection. Re-enabling shows current state and follows new transcript entries from EOF without replaying the gap.
+Supported hosts show native child sessions, a Swarm Board agent panel with members, tasks and recent posts, and an optional composer pill with a shared preview. The board and preview are read-only: they cannot send messages, assign tasks or control agents. The board can show message text; ACP board tool cards expose only bounded metadata. Turning monitoring off stops collection. Re-enabling shows current state and follows new transcript entries from EOF without replaying the gap.
 
 ### Native wire steer
 

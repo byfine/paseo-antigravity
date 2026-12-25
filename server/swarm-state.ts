@@ -16,6 +16,7 @@ import {
   clippedText,
   decodeTranscriptArgs,
   defaultTranscriptPath,
+  ERROR_NOTICE_RE,
   extractSystemMessageBody,
   genericToolStatus,
   IDLE_NOTICE_RE,
@@ -412,10 +413,13 @@ async function readChildTranscriptSettlement(
     if (!step) return;
     if (step.type === "PLANNER_RESPONSE") {
       sawPlanner = true;
-      const calls = parseRawToolCalls(step);
+      lastPlannerStatus = typeof step.status === "string" ? step.status : undefined;
+      const calls =
+        lastPlannerStatus === "ERROR" || lastPlannerStatus === "CANCELED"
+          ? []
+          : parseRawToolCalls(step);
       lastPlannerHadToolCalls = calls.length > 0;
       pendingCalls = calls.length;
-      lastPlannerStatus = typeof step.status === "string" ? step.status : undefined;
       return;
     }
     if (step.type === "GENERIC" && pendingCalls > 0) {
@@ -440,8 +444,7 @@ async function readChildTranscriptSettlement(
   }
   const settled =
     pendingCalls === 0 &&
-    ((sawPlanner && !lastPlannerHadToolCalls) ||
-      lastPlannerStatus === "ERROR" ||
+    ((sawPlanner && !lastPlannerHadToolCalls && lastPlannerStatus !== "ERROR") ||
       lastPlannerStatus === "CANCELED");
   if (options.cache) {
     options.cache.children ??= new Map();
@@ -468,6 +471,8 @@ async function readTranscriptSubagents(
     if (!step) return;
     if (step.type === "PLANNER_RESPONSE") {
       pending.length = 0;
+      const stepStatus = typeof step.status === "string" ? step.status : undefined;
+      if (stepStatus === "ERROR" || stepStatus === "CANCELED") return;
       for (const call of parseRawToolCalls(step)) {
         const name = typeof call.name === "string" ? call.name : "tool";
         pending.push({ name, args: decodeTranscriptArgs(call.args) });
@@ -478,9 +483,9 @@ async function readTranscriptSubagents(
       const sender = SENDER_RE.exec(step.content)?.[1];
       if (!sender) return;
       if (sender === "system") {
-        const idleMatch = IDLE_NOTICE_RE.exec(extractSystemMessageBody(step.content));
-        if (!idleMatch) return;
-        const id = idleMatch[1]!;
+        const body = extractSystemMessageBody(step.content);
+        const id = IDLE_NOTICE_RE.exec(body)?.[1] ?? ERROR_NOTICE_RE.exec(body)?.[1];
+        if (!id) return;
         const target = byId.get(id);
         if (target && target.status !== "closed") target.status = "idle";
         receivedReply.delete(id);
