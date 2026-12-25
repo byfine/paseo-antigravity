@@ -26,7 +26,7 @@ const MANAGE_LIST_MARKER_RE = /^You have \d+ active subagent\(s\):\r?\n/;
 const TIMESTAMP_HEADER_RE = /^(?:(?:Created At|Completed At): [^\r\n]*\r?\n)+/;
 const COMPLETED_AT_HEADER_RE = /^Completed At:\s*([^\r\n]+)/m;
 const CREATED_AT_HEADER_RE = /^Created At:\s*([^\r\n]+)/m;
-export const IDLE_NOTICE_RE = /^Subagent\s+([^\s]+)\s+has gone idle\.?$/;
+export const IDLE_NOTICE_RE = /^Subagent\s+([^\s]+)\s+has gone idle(?:\.(?:\s|$)|$)/;
 export const SENDER_RE = /\bsender=([^\s\]]+)/;
 const MESSAGE_TIMESTAMP_RE = /\btimestamp=([^\s\]]+)/;
 const SYSTEM_MESSAGE_CONTENT_RE =
