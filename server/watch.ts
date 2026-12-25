@@ -88,6 +88,7 @@ interface Session {
   cancelApprovals: Map<Id, number>;
   replay: boolean;
   retiredTools: Set<string>;
+  replayUnfinished: Set<string>;
   messages: Map<string, Turn | "retired">;
   turnMessages: string[];
   background: BackgroundTasks;
@@ -388,6 +389,7 @@ export class Watch {
         cancelApprovals: new Map(),
         replay: false,
         retiredTools: new Set(),
+        replayUnfinished: new Set(),
         messages: new Map(),
         turnMessages: [],
         background: new BackgroundTasks(),
@@ -583,10 +585,20 @@ export class Watch {
     if (m.method !== "session/update" || !sid) return;
     const u = record(p.update),
       s = this.session(sid);
-    // Relayed child tools still own approvals above, but are not parent work.
-    // The SDK excludes their rows, so no timeline completion will call finishTool.
-    if (typeof u.toolCallId === "string" && relayedSubagentToolCallId.test(u.toolCallId) &&
-        (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update")) return;
+    const toolFrame = u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update";
+    if (toolFrame && typeof u.toolCallId === "string") {
+      // Relayed children own approvals but have no parent timeline row.
+      if (relayedSubagentToolCallId.test(u.toolCallId)) return;
+      if (u.status === "completed" || u.status === "failed" || u.status === "cancelled" || u.status === "canceled") {
+        s.replayUnfinished.delete(u.toolCallId);
+      } else if (s.replay && !s.retiredTools.has(u.toolCallId)) {
+        s.replayUnfinished.add(u.toolCallId);
+      } else if (!s.replay && (u.status === "pending" || u.status === "in_progress") &&
+          s.replayUnfinished.delete(u.toolCallId)) {
+        // Only explicit live work may reactivate an unfinished history row.
+        s.retiredTools.delete(u.toolCallId);
+      }
+    }
     const priorTool = typeof u.toolCallId === "string" ? s.tools.get(u.toolCallId) : undefined;
     const name = typeof u.name === "string" ? u.name : priorTool?.name ??
       (typeof u.title === "string" && TRACKED_TITLES.has(u.title) ? u.title : undefined);
@@ -603,8 +615,7 @@ export class Watch {
     // Live late exit evidence still matters after a background launcher row retired,
     // but retired non-background tool echoes must never manufacture a new guard.
     // Replay is history, never evidence of a currently running daemon/job.
-    if (typeof u.toolCallId === "string" &&
-        (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") &&
+    if (toolFrame && typeof u.toolCallId === "string" &&
         (!s.retiredTools.has(u.toolCallId) || s.background.has(u.toolCallId))) {
       s.background.observe(u.toolCallId, name, u,
         this.turn?.nativeSessionId === sid ? this.turn.turnId : undefined, kind);

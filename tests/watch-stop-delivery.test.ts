@@ -9,6 +9,56 @@ const make = () => {
   return w;
 };
 
+function replayTools() {
+  const w = new Watch({startup: 1000, cancel: 50, stall: 100});
+  const child = "00000000-0000-0000-0000-000000000000:child";
+  const tool = (toolCallId: string, status: string | undefined, at: number) =>
+    w.observe("in", {jsonrpc: "2.0", method: "session/update", params: {sessionId: "s",
+      update: {sessionUpdate: "tool_call_update", toolCallId, status}}}, at);
+  w.observe("out", {jsonrpc: "2.0", id: 1, method: "session/load", params: {sessionId: "s"}}, 0);
+  for (const id of ["active", "history", "done", "late", child]) tool(id, "pending", 1);
+  tool("done", "completed", 2);
+  tool("done", "in_progress", 3); // An echo within replay cannot undo a terminal.
+  w.observe("in", {jsonrpc: "2.0", id: 1, result: {}}, 4);
+  return {w, tool, child};
+}
+
+for (const status of ["pending", "in_progress"]) test(`only explicit live ${status} reactivates an unfinished replay tool for Stop`, () => {
+  const {w, tool, child} = replayTools();
+  tool("done", status, 5);
+  tool("late", "failed", 6);
+  tool("late", status, 7);
+  tool(child, status, 8);
+  tool("active", undefined, 9);
+  assert.equal(w.canContinue(), true);
+  assert.equal(w.requestStop(10), undefined);
+  tool("active", status, 11);
+  assert.equal(w.canContinue(), false);
+  const token = w.requestStop(12);
+  assert.notEqual(token, undefined);
+  w.observe("out", {jsonrpc: "2.0", method: "session/cancel", params: {sessionId: "s"}}, 13);
+  w.beginCancelWrite("s")();
+  w.acknowledgeStop(token!);
+  assert.deepEqual(w.check(62), {});
+  assert.match(w.check(63).failure!, /cancel request/i);
+  tool("active", "completed", 64);
+  tool("active", status, 65);
+  assert.equal(w.canContinue(), true);
+  assert.deepEqual(w.check(200), {});
+});
+
+test("a live replay tool blocks stall recovery until a fresh quiet interval after completion", () => {
+  const {w, tool} = replayTools();
+  w.startTurn("turn", 5);
+  w.observe("out", {jsonrpc: "2.0", id: 2, method: "session/prompt", params: {sessionId: "s"}}, 5);
+  tool("active", "in_progress", 20);
+  assert.deepEqual(w.check(300), {});
+  tool("active", "completed", 301);
+  tool("active", "pending", 350);
+  assert.deepEqual(w.check(400), {});
+  assert.deepEqual(w.check(401), {stall: "turn"});
+});
+
 for (const order of ["sdk-first", "write-first"]) test(`Stop needs SDK acknowledgement AND local cancel write: ${order}`, () => {
   const w = make(), token = w.requestStop(1)!;
   const written = w.beginCancelWrite("s");

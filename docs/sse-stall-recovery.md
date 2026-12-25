@@ -22,6 +22,8 @@ Any gate closing discards the current eligible interval. Reopening starts a full
 
 The transport's existing timer-gap detector calls `watch.resume(now, lastTick)` after a gap over five seconds or a backwards clock jump. The new eligibility clock is rebased with existing activity/cancel clocks: pre-suspend and future-dated clocks move to wake time, while fresh post-wake work retains its timestamps. Recovery never uses time asleep as eligible silence. Checks run at the existing bounded polling interval, so the configured threshold (default 300 seconds) is a threshold, not a precise wall-clock deadline.
 
+Replayed tools alone never become Stop targets. After `session/load`, only an explicit live `pending` or `in_progress` update can reactivate an unfinished replay tool for normal tracking. A foreground tool then blocks stall recovery and can be targeted by Stop. Terminal rows stay retired even if echoed later, and relayed child tools remain excluded from parent tracking.
+
 ### Interactive question protection
 
 The `approvals` guard covers both `session/request_permission` and session-scoped `elicitation/create`, regardless of whether a foreground tool row accompanies the request. Paseo `>=0.18.2` provides native form cards through the public ACP SDK; the plugin does not parse schemas, synthesize cards or auto-answer forms.
