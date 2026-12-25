@@ -9,6 +9,7 @@ import { AsyncResource } from "node:async_hooks";
 import { provider } from "../server/provider.ts";
 import { createTransport } from "../server/transport.ts";
 import { WireSteer } from "../server/wire-steer.ts";
+import { SessionRegistry } from "../server/session-registry.ts";
 
 function makeTempRoot(prefix: string): string {
   const base = path.resolve(".tmp");
@@ -495,6 +496,7 @@ test("provider intercepts open-prompt steer on the wire without session/cancel a
 async function heldTurn(t: TestContext, capabilities = ["prompt.message", "prompt.steer"], options: {
   runAcpProvider?: typeof runAcpProvider;
   createTransport?: typeof createTransport;
+  sessionRegistry?: SessionRegistry;
   initial?: string;
 } = {}) {
   const { initial = "HOLD_OPEN", ...overrides } = options;
@@ -606,20 +608,82 @@ test("pending steer IDs deduplicate on one transport but remain independent acro
   assert.equal(readWireLog(root).filter(e => e.method === "session/prompt").length, 4);
 });
 
+type Publish = (event: ProviderEvent) => void;
+function interceptEvents(wrap: (publish: Publish) => Publish): typeof runAcpProvider {
+  return options => {
+    const sdk = runAcpProvider(options);
+    return { ...sdk, async connect(request) {
+      const core = await sdk.connect(request);
+      return { ...core, onEvent: listener => core.onEvent(wrap(listener)) };
+    } };
+  };
+}
+
+test("a delayed SDK close blocks reuse even after transport cleanup, then permits wire steer", async t => {
+  const registry = new SessionRegistry();
+  const delayed: Array<() => void> = [];
+  const { conn, events, open, steer, receipt } = await heldTurn(t, undefined, {
+    sessionRegistry: registry,
+    runAcpProvider: interceptEvents(publish => e => {
+      if (e.type === "session.closed" || (e.type === "request.completed" && e.requestId === "close"))
+        delayed.push(AsyncResource.bind(() => publish(e)));
+      else publish(e);
+    }),
+  });
+  await conn.send({ type: "session.close", requestId: "close", sessionId: "s" });
+  // 0.17.3 already dropped the session while agy is still closing.
+  await assert.rejects(open("s"), /Session already exists: s/);
+  for (let i = 0; i < 200 && delayed.length < 2; i++) await sleep(10);
+  assert.equal(delayed.length, 2);
+  // Both SDKs now consider the ID free, but the provider has not seen the close.
+  await assert.rejects(open("s"), /Session already exists: s/);
+  delayed.forEach(deliver => deliver());
+  assert.equal(registry.get("s"), undefined);
+  await open("s");
+  assert.ok(registry.get("s"));
+  assert.equal(events.filter(e => e.type === "session.opened").length, 2);
+  await steer("new owner");
+  const result = receipt();
+  assert.ok(result?.type === "session.prompt_result" && result.result.type === "steer");
+});
+
+test("late terminal events from an old transport cannot retire a reopened session or its steer", async t => {
+  const registry = new SessionRegistry();
+  let late!: Publish;
+  const { conn, events, root, open, steer } = await heldTurn(t, undefined, {
+    sessionRegistry: registry,
+    runAcpProvider: interceptEvents(publish => e => {
+      // Model a failed close after process exit, with terminal notifications
+      // arriving later in the old close's async context.
+      if (e.type === "session.closed") late = AsyncResource.bind(publish);
+      else if (e.type === "request.completed" && e.requestId === "close")
+        publish({ type: "request.failed", requestId: e.requestId, error: { message: "close failed" } });
+      else publish(e);
+    }),
+  });
+  await conn.send({ type: "session.close", sessionId: "s", requestId: "close" });
+  await waitFor(events, e => e.type === "request.failed" && e.requestId === "close");
+  assert.equal(registry.get("s"), undefined);
+  await open("s");
+  const from = events.length;
+  const sent = steer("LATE_HANDOFF");
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
+    e.item.text.includes("Awaiting release"), from);
+  late({ type: "session.runtime_failed", sessionId: "s", error: { message: "old failure" } });
+  late({ type: "session.closed", sessionId: "s" });
+  assert.ok(registry.get("s"));
+  assert.ok(!events.slice(from).some(e => e.type === "session.closed" || e.type === "session.runtime_failed"));
+  assert.equal(steer("duplicate"), sent);
+  writeFileSync(path.join(root, "wire-log.jsonl.release"), "");
+  await sent;
+  assert.deepEqual(events.slice(from).flatMap(e => e.type === "session.prompt_result" ? [e.result.type] : []), ["steer"]);
+});
+
 test("late notices and failures cannot overwrite a reopened session's diagnostics", async t => {
   let callbacks!: { notice(message: string): void; fail(message: string): void };
-  let publish!: (event: ProviderEvent) => void;
+  let publish!: Publish;
   const { conn, events, open } = await heldTurn(t, undefined, {
-    runAcpProvider(options) {
-      const sdk = runAcpProvider(options);
-      return { ...sdk, async connect(request) {
-        const core = await sdk.connect(request);
-        return { ...core, onEvent(listener) {
-          publish = listener;
-          return core.onEvent(listener);
-        } };
-      } };
-    },
+    runAcpProvider: interceptEvents(listener => (publish = listener)),
     createTransport(...args) {
       if (args[1].sessionId === "s") callbacks = { notice: args[2], fail: args[4]! };
       return createTransport(...args);
