@@ -4,11 +4,18 @@ Engineering charter for Better Paseo Antigravity (`better-paseo-antigravity`).
 
 ## Product boundary
 
-Make the official Antigravity CLI reliable in Paseo, especially during long sessions.
-Preserve native streaming, history, tool identity, approvals and orchestration.
-Prioritize predictable Stop, bounded cleanup and actionable failure reports over new UI.
+Limit the plugin to protocol adaptation, bounded cleanup and actionable diagnostics.
+Preserve native streaming, history, tool identity, approvals and predictable Stop.
+Paseo and the official CLI own session creation, persistence, restoration, orchestration
+and execution policy.
 
-- Adapt the protocol; do not replace the agent, redirect its children or migrate sessions.
+- Do not replace the agent, redirect its children, migrate sessions or maintain a
+  shadow session or alternative orchestration layer.
+- No runtime reconnect or reconstruction controllers, prompt replay queues, or
+  rebuilding executable context from private storage or by seeding a new session
+  with history (including proposals like #32).
+- Keep upstream failures observable. After a CLI exit, only an explicit user action
+  through public Paseo SDK capabilities may restore a saved session.
 - Do not build a login service, model gateway, billing client or private history browser.
 - Do not bypass account eligibility, provider limits or user permission decisions.
 - Keep the minimum supported Paseo SDK working; feature-detect newer capabilities.
@@ -29,6 +36,8 @@ Never let a stale session, timer or subscription affect a different session or h
 1. Use only public Paseo SDK exports, negotiated ACP capabilities and the unmodified
    official `agy` CLI contract. No host internals, private endpoints or direct model
    traffic. Keep protocol stdout clean and preserve the user's launch environment.
+   Document each temporary compatibility layer's upstream gap, lowest affected
+   supported version and exit criteria. Never turn it into a standalone platform.
 2. Never read credentials, token stores, private session databases or inboxes. Leave
    sign-in to the CLI. Never log or persist injected authorization headers. Keep the
    optional Paseo MCP proxy off by default, on loopback and scoped to one session.
@@ -39,10 +48,15 @@ Never let a stale session, timer or subscription affect a different session or h
    and `.system_generated/swarm/` under verified local session roots owned by this
    provider and its native children. Exclude remote and wrapped sessions. Stop on
    disable; do not replay the gap or depend on monitoring for ACP or wire steer.
+   Local activity, Swarm Board and its composer integration are maintenance-only:
+   fix defects, security issues, leaks and upstream format regressions. No new data
+   sources, settings, panels, subscriptions or orchestration capabilities.
 5. SSE stall recovery is off by default and independent of quiet diagnostics. Protect
    replay, approvals, tools and unfinished background work. Only continue after clean
    cancellation on a healthy transport, with bounded retries. Stop, new input, disable
    or disconnect invalidates pending work. Never resend the original prompt.
+   Maintenance-only: do not expand triggers, settings, retry budgets or scope.
+   Never revive a dead transport, restart the CLI or reconstruct a session.
 6. Keep diagnostics content-free. Allowlist scalar state, timing and failure codes;
    never dump prompts, reasoning, transcripts, tool arguments/results, sensitive paths,
    auth URLs, environment values or raw stderr. Preserve the actionable cause.
@@ -77,6 +91,8 @@ when behavior changes. Distinguish fixture evidence from actual host or device r
 
 ## Before delivery
 
+- For any maintenance-only module change, identify the broken existing behavior,
+  include a regression test and explain why the fix adds no capability or setting.
 - Use Node 24 and the pinned pnpm. Prepare both SDK trees with frozen lockfiles:
   `pnpm install --frozen-lockfile` and
   `pnpm --dir tests/sdk-current install --frozen-lockfile --ignore-scripts`.

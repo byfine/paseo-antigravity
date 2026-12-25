@@ -52,7 +52,45 @@ test("manifest icon and listing media assets exist inside the plugin directory",
 
 const installCommand = /\b(?:paseo\s+plugin\s+(?:add|install)|npm\s+(?:install|i)|pnpm\s+(?:add|install))\b/i;
 
-for (const file of ["OVERVIEW.md", "OVERVIEW.zh-CN.md"]) {
+const retiredRecovery = /crash[-_ ]?(?:auto[-_ ]?)?recovery|auto[- ]?reconnect|崩溃(?:自动)?恢复|自动重连/i;
+
+test("registry metadata omits installation commands and retired recovery claims", () => {
+  const metadata = JSON.stringify(manifest);
+  assert.doesNotMatch(metadata, installCommand);
+  assert.doesNotMatch(metadata, retiredRecovery);
+});
+
+for (const { file, listing, on, off, quota, optional } of [
+  {
+    file: "OVERVIEW.md", listing: manifest, on: "on by default", off: "off by default",
+    quota: /Plan quota.*on by default/,
+    optional: /SSE stall recovery.*Paseo MCP lazy proxy.*read-only local activity.*Swarm Board.*off by default/,
+  },
+  {
+    file: "OVERVIEW.zh-CN.md", listing: manifest.translations["zh-CN"], on: "默认开启", off: "默认关闭",
+    quota: /套餐用量.*默认开启/,
+    optional: /SSE 静默恢复.*Paseo MCP 延迟代理.*只读本地活动.*Swarm 看板.*默认关闭/,
+  },
+]) {
+  test(`${file} matches its registry summary and lists exactly four host settings with their defaults`, () => {
+    const markdown = readFileSync(join(root, file), "utf8");
+    const [title, summary] = markdown.split(/\r?\n\r?\n/);
+    assert.equal(title, "# " + listing.name);
+    assert.equal(summary, listing.description);
+    assert.match(summary, quota);
+    assert.match(summary, optional);
+    assert.doesNotMatch(markdown, retiredRecovery);
+
+    const rows = [...markdown.matchAll(/^  - `([\w-]+)` *(?:\(|（)([^)）]+)[)）]/gm)];
+    assert.equal(rows.length, 4);
+    assert.deepEqual(Object.fromEntries(rows.map(([, id, state]) => [id, state])), {
+      "usage-quota": on,
+      "stall-recovery": off,
+      "local-activity": off,
+      "mcp-lazy-proxy": off,
+    });
+  });
+
   test(`${file} is nonempty, omits installation commands and contains valid JSON examples`, () => {
     const markdown = readFileSync(join(root, file), "utf8");
     assert.ok(markdown.trim(), `${file} is empty`);
