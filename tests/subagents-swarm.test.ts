@@ -1417,7 +1417,12 @@ test("nested baseline wake opens ancestors, child->parent message settles turn, 
     { type: "GENERIC", status: "DONE", content: 'Created the following subagent:\n{"conversationId":"pref-c"}' },
     // Idle notice while pref-c has pendingToolCalls is ignored.
     { type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>\n[Message] sender=system\ncontent=Subagent pref-c has gone idle.\n</SYSTEM_MESSAGE>" },
+    { type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>\n[Message] sender=system content=Subagent pref-c has gone idle. This was the subagent's most recent response: PASS\n</SYSTEM_MESSAGE>" },
   ]);
+  await obs.onReady(); // Drain both notices before checking the still-open tool and turn.
+  assert.ok(events.some(e => e.type === "timeline.item" && e.sessionId === "pref-c" &&
+    e.item.type === "tool_call" && e.item.status === "running"));
+  assert.ok(!events.some(e => e.type === "session.turn" && e.sessionId === "pref-c" && e.state !== "started"));
   await waitFor(() =>
     events.some(
       (e) =>

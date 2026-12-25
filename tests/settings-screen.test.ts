@@ -1572,6 +1572,24 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   (openBtn.props.onPress as () => void)();
   assert.equal(opened, 3);
 
+  // Stopped workers are still listed on the board, but cannot keep the pill alive.
+  const stopped = { name: "worker", conversationId: "c1", phase: "stopped", killed: false };
+  for (const members of [
+    [stopped],
+    [
+      stopped,
+      { name: "coordinator", conversationId: "c0", phase: "waiting", killed: false },
+      { name: "former", conversationId: "c2", phase: "killed", killed: true },
+    ],
+  ]) {
+    const tree = createRenderer().render(React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: { status: "active", snapshot: { ...activeEvent.snapshot, members } },
+    }));
+    assert.equal(tree.length, 0);
+  }
+
   // Coordinator-only idle swarm hides stale pill; coordinator working stays visible.
   for (const coordinator of [
     { name: "coordinator" },

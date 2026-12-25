@@ -145,8 +145,8 @@ function summarizeSwarmActivity(event?: SwarmWatchEvent | null): SwarmActivitySu
   const { snapshot } = event;
   const liveMembers = snapshot.members.filter((m) => !isKilledMember(m));
   const workingMembers = liveMembers.filter((m) => m.phase === "working").length;
-  const liveWorkers = liveMembers.filter((m) => !isCoordinator(m));
-  const hasActiveSwarm = liveWorkers.length > 0 || workingMembers > 0;
+  const hasActiveSwarm = workingMembers > 0 ||
+    liveMembers.some((m) => !isCoordinator(m) && m.phase !== "stopped");
 
   if (!hasActiveSwarm) return null;
 

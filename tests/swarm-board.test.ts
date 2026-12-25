@@ -1515,8 +1515,8 @@ test("readSwarmBoardState invalidates and prunes child transcript cache when chi
   assert.equal(cache.children?.has("c-1"), false);
 });
 
-test("readSwarmBoardState settles subagent via system idle notice with trailing response text", async () => {
-  const appDataDir = path.join(TMP_ROOT, "idle-notice-board-app");
+for (const sender of ["system", "other"]) test(`idle notice with trailing response text: sender=${sender}`, async () => {
+  const appDataDir = path.join(TMP_ROOT, "idle-notice-board-app-" + sender);
   const sessionId = "idle-notice-board";
   const rootTranscript = transcriptPath(appDataDir, sessionId);
 
@@ -1538,7 +1538,7 @@ test("readSwarmBoardState settles subagent via system idle notice with trailing 
         step_index: 3,
         type: "SYSTEM_MESSAGE",
         content:
-          "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T10:45:24Z sender=system priority=MESSAGE_PRIORITY_HIGH " +
+          `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T10:45:24Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH ` +
           "content=Subagent sub-idle-1 has gone idle. This was the subagent's most recent response: PASS\nline 2",
       }),
     ].join("\n") + "\n",
@@ -1548,5 +1548,5 @@ test("readSwarmBoardState settles subagent via system idle notice with trailing 
   assert.ok(snapshot);
   assert.equal(snapshot.subagents.length, 1);
   assert.equal(snapshot.subagents[0]?.conversationId, "sub-idle-1");
-  assert.equal(snapshot.subagents[0]?.status, "idle");
+  assert.equal(snapshot.subagents[0]?.status, sender === "system" ? "idle" : "running");
 });

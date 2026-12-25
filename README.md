@@ -108,9 +108,11 @@ paseo plugin update better-paseo-antigravity
 
 ## Shared catalog discovery
 
-Ordinary official `agy acp` launches now share Paseo's model/mode/thinking catalog across the global target and workspaces with the same executable, arguments and environment. This reduces repeated discovery sessions and cold starts during background refresh. Custom launch arguments, wrappers and known relative configuration paths conservatively keep per-workspace discovery; actual session working directories are unchanged.
+Ordinary official `agy acp` launches share Paseo's model, mode and thinking catalog across the global target and workspaces with the same executable, arguments and environment. Custom arguments, wrappers and relative configuration paths can keep discovery per workspace. Session working directories are unchanged.
 
-The plugin sets `catalogRefresh: "on_demand"` on both the default and configured custom registrations: on Paseo `>= 0.18.2`, this disables the 30-minute background refresh schedule and persists discovered catalogs on disk (older Paseo `0.17.3` hosts ignore the field and keep background refresh). Historical empty conversations are not deleted automatically; external login/settings changes still require Refresh. See [supported launch shapes, fallback rules and tests](./docs/catalog-discovery.md).
+The default and configured custom providers request `catalogRefresh: "on_demand"`. Paseo `>=0.18.2` caches catalogs on disk and skips the 30-minute background timer. Paseo `0.17.3` ignores this field and keeps its background schedule.
+
+A cache miss, manual Refresh or a detected change to the CLI binary can still trigger a probe and leave an empty conversation. Use Refresh after external login or settings changes, or if the CLI behind an unchanged wrapper changes. Existing conversations are not deleted. See [catalog discovery and fallback rules](./docs/catalog-discovery.md).
 
 ## Diagnosing a quiet session
 
@@ -257,7 +259,7 @@ Costs and limits:
 ## Local activity monitor (opt-in)
 
 - Off by default in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). The daemon reads only `transcript.jsonl` and `.system_generated/swarm/` for this plugin's own local sessions and their native children. It never writes these files, disables native subagents or reroutes their work. Wrapped and remote sessions are excluded. Persisted sessions require a known directory for the registered provider; the plugin does not guess a default account.
-- On hosts with `session.subsession`, `invoke_subagent` and Swarm workers appear as native children with worktree directories and redacted `define_subagent.SystemPrompt`. The Swarm Board agent panel shows current members, tasks, subagents and recent posts via `antigravity.swarm.watch`. Unlike the redacted ACP tool cards, this view can show actual board messages. The optional composer pill appears only for active Swarm sessions (plain subagents stay in Paseo's native Subagents pill); opening the panel requires host layout support.
+- On hosts with `session.subsession`, `invoke_subagent` and Swarm workers appear as native children with worktree directories and redacted `define_subagent.SystemPrompt`. The Swarm Board agent panel shows current members, tasks, subagents and recent posts via `antigravity.swarm.watch`. Unlike the redacted ACP tool cards, this view can show actual board messages. The optional composer pill shows Swarm activity only. Waiting workers show `Swarm · idle`; stopped or killed workers alone do not keep the pill visible. Plain subagents appear in Paseo's native Subagents pill only on hosts that support it. Opening the panel requires host layout support.
 - Turning the switch off stops collection and closes observed children. Re-enabling reads current state and establishes fresh transcript offsets at EOF. It does not replay missed transcript entries. The current board can still contain older posts, and previously published timeline items are not erased.
 - Unchanged idle workers and board snapshots back off to a 3-second polling interval. Tool and turn events reset worker polling; settings and session registration changes wake the board. With settings notifications, a disabled board waits without polling.
 - The composer pill skips subscribing on tabs owned by other providers (via feature-detected `useAgent`) and shares a single subscription with its popover; the server backs off foreign providers (`10s`) and refreshes cached targets periodically (`5s`).

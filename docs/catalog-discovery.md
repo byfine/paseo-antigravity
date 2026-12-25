@@ -40,11 +40,15 @@ The assumption that ordinary catalogs are directory-independent follows the curr
 
 ## Refresh and limits
 
-For equivalent supported launches, Paseo 0.18.2 refreshes the global catalog first and reuses its refreshed key for workspace warmups. A round that previously performed one discovery per target can perform one discovery total, including one status probe. A cold provider connection may have an additional initialization handshake, depending on the host SDK.
+The default and configured custom providers set `catalogRefresh: "on_demand"` on the outer registration. Paseo `>=0.18.2` skips the 30-minute background timer for these providers and persists catalogs across restarts. The local `CompatibleRegistration` type keeps the `0.17.3` SDK baseline working; that host ignores the field and retains background refresh. Other providers and independently started CLI processes are unaffected.
 
-The plugin sets `catalogRefresh: "on_demand"` on both the default and configured custom registrations (typed locally via `CompatibleRegistration` so the `0.17.3` SDK baseline remains supported). On Paseo `>= 0.18.2`, this matches Paseo's built-in ACP providers: the host removes the provider from the 30-minute background refresh schedule and persists discovered catalogs on disk (`provider-catalogs.json`) with binary-fingerprint invalidation, preventing background zero-step probe sessions from accumulating for both official launches and custom wrappers. Older hosts (`0.17.3`) ignore the unknown field and retain shared-key background refresh. This does not affect other providers, the built-in Antigravity provider or independently started CLI processes.
+On-demand discovery can still open a zero-step probe session:
 
-Manual refresh still requests fresh discovery and updates targets sharing the key. Changes to command, arguments or environment yield a different identity. External account/settings changes do not change this pure launch identity; use Refresh (on Paseo `>= 0.18.2`, replacing the CLI binary at the same path invalidates the persisted cache via its binary fingerprint; on `0.17.3`, await the next background refresh). Paseo can retain the last successful catalog when a refresh fails. No settings-file mtime is used: startup may rewrite that file and cause a self-invalidating cache.
+- A requested catalog is not cached. Changes to the executable path, arguments or environment can change the launch identity. Equivalent targets can share a discovery; fallback launches may probe separately per target.
+- The user chooses Refresh. This requests fresh discovery for targets sharing the key. Use it after external account or settings changes that leave the launch identity unchanged.
+- The host detects a changed executable fingerprint, even at the same path. If the executable is a wrapper, updating the CLI behind it may leave the wrapper unchanged. Use Refresh in that case.
+
+A cold provider connection may require an extra initialization handshake. Paseo can retain the last successful catalog if refresh fails. The plugin does not use settings-file modification times: CLI startup can rewrite those files and invalidate its own cache.
 
 Historical conversations, logs and brain directories are not removed. Do not infer that every zero-step conversation was a catalog probe. Source changes do not update the loaded plugin until it is reloaded; the fix should be deployed separately after review.
 
@@ -52,7 +56,7 @@ Historical conversations, logs and brain directories are not removed. Do not inf
 
 - `tests/catalog-cache-key.test.ts`: registration, equal targets, forced-refresh key stability, environment insertion order, distinct launch inputs, opaque digest, argument fallbacks and relative path environments.
 - `tests/catalog-discovery.test.ts`: a small documented host-policy fixture drives the actual plugin and public ACP SDK against a disposable local mock executable. It verifies concurrent equivalent targets produce one `session/new`, each subsequent refresh adds only one, per-model thinking options remain intact, and fallback launches preserve both process cwd and wire cwd. It sends no model prompts.
-- `tests/contribute.test.ts`: verifies the outer registration exposes the callback.
+- `tests/contribute.test.ts`: verifies the default and custom registrations expose the cache-key callback and request on-demand refresh. It does not exercise host timers or disk persistence.
 - Run `pnpm typecheck`, `pnpm test` and `pnpm test:current` for the baseline 0.17.3 and pinned 0.22.0 SDKs. The host-policy fixture is not a test of the full live Paseo daemon; no real model or account is used.
 
 ## Sources
