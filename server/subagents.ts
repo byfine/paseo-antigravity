@@ -6,6 +6,7 @@ import {
   buildToolCallItem,
   type CreatedSubagentRecord,
   decodeTranscriptArgs,
+  ERROR_NOTICE_RE,
   extractSystemMessageBody,
   extractUserInputText,
   fileUriToLocalPath,
@@ -231,6 +232,7 @@ function isTurnSettled(child: ChildState): boolean {
     child.lifecycle.phase === "running" &&
     child.lifecycle.sawPlannerResponse &&
     !child.lifecycle.lastPlannerHadToolCalls &&
+    child.lifecycle.lastPlannerStatus !== "ERROR" &&
     child.pendingToolCalls.length === 0
   );
 }
@@ -881,29 +883,49 @@ class ActivityGeneration {
     const content = ctx.step.content;
     if (typeof content !== "string") return;
     const sender = SENDER_RE.exec(content)?.[1];
-    const idleMatch =
-      sender === "system" ? IDLE_NOTICE_RE.exec(extractSystemMessageBody(content)) : null;
-    if (idleMatch) {
-      await this.settleIdleChild(
-        idleMatch[1]!,
-        ctx.emit,
-        messageTimestamp(content) ?? parseIsoTimestamp(ctx.step.created_at),
-      );
+    if (!sender) return;
+    if (sender === "system") {
+      const body = extractSystemMessageBody(content);
+      const noticeTimestamp = messageTimestamp(content) ?? parseIsoTimestamp(ctx.step.created_at);
+      const idleMatch = IDLE_NOTICE_RE.exec(body);
+      if (idleMatch) {
+        await this.settleIdleChild(idleMatch[1]!, ctx.emit, noticeTimestamp);
+        return;
+      }
+      const errorMatch = ERROR_NOTICE_RE.exec(body);
+      if (errorMatch) {
+        await this.settleIdleChild(errorMatch[1]!, ctx.emit, noticeTimestamp, {
+          reason: trimmedString(errorMatch[2]),
+        });
+      }
       return;
     }
-    if (!sender || sender === "system") return;
     if (await this.handleSentChildMessage(ctx, sender, content)) return;
     this.handleParentMessage(ctx, sender, content);
+  }
+
+  private settleRunningChild(child: ChildState, failure?: { reason?: string }): void {
+    if (child.lifecycle.phase !== "running") return;
+    if (failure && child.pendingToolCalls.length > 0) {
+      this.cancelPendingToolCalls(child);
+      child.pendingToolCalls.length = 0;
+    }
+    const state = failure ? "failed" : plannerTerminalState(child.lifecycle.lastPlannerStatus);
+    const errorMessage = failure
+      ? (failure.reason ?? child.lifecycle.lastError)
+      : child.lifecycle.lastError;
+    this.finishChildTurn(child, state, errorMessage);
   }
 
   private async settleIdleChild(
     childId: string,
     emit: boolean,
     idleTimestamp: number | null,
+    failure?: { reason?: string },
   ): Promise<void> {
     const target = this.children.get(childId);
     if (!target || target.kind !== "subagent" || !emit || !isOpenChild(target)) return;
-    const crossed = await this.drainChildLines(target, idleTimestamp);
+    const crossed = await this.drainChildLines(target, idleTimestamp, failure);
     if (crossed || target.lifecycle.phase !== "running") return;
     if (
       idleTimestamp !== null &&
@@ -912,12 +934,8 @@ class ActivityGeneration {
     ) {
       return;
     }
-    if (target.pendingToolCalls.length > 0) return;
-    this.finishChildTurn(
-      target,
-      plannerTerminalState(target.lifecycle.lastPlannerStatus),
-      target.lifecycle.lastError,
-    );
+    if (!failure && target.pendingToolCalls.length > 0) return;
+    this.settleRunningChild(target, failure);
   }
 
   private async handleSentChildMessage(
@@ -994,9 +1012,10 @@ class ActivityGeneration {
   }
 
   private processPlannerResponse(ctx: StepContext): void {
-    const { childOwner, step, stepIndex, timestamp, emit } = ctx;
+    const { childOwner, step, stepIndex, stepStatus, timestamp, emit } = ctx;
     this.flushTrailingToolCalls(ctx);
-    const toolCalls = parseRawToolCalls(step);
+    const aborted = stepStatus === "ERROR" || stepStatus === "CANCELED";
+    const toolCalls = aborted ? [] : parseRawToolCalls(step);
     this.recordPlannerState(ctx, toolCalls.length > 0);
     for (const [idx, rawCall] of toolCalls.entries()) {
       this.registerPlannerToolCall(ctx, rawCall, idx);
@@ -1012,7 +1031,7 @@ class ActivityGeneration {
         timestamp,
       );
     }
-    this.finishFailedPlannerTurn(ctx, toolCalls.length);
+    this.finishCanceledPlannerTurn(ctx);
   }
 
   private flushTrailingToolCalls({ owner, childOwner, timestamp, emit }: StepContext): void {
@@ -1041,7 +1060,11 @@ class ActivityGeneration {
       childOwner.lifecycle.sawPlannerResponse = true;
       childOwner.lifecycle.lastPlannerHadToolCalls = hadToolCalls;
       childOwner.lifecycle.lastPlannerStatus = stepStatus;
-      if (isNonBlankString(step.error)) childOwner.lifecycle.lastError = step.error.trim();
+      if (isNonBlankString(step.error)) {
+        childOwner.lifecycle.lastError = step.error.trim();
+      } else if (stepStatus !== "ERROR") {
+        childOwner.lifecycle.lastError = undefined;
+      }
     }
     if (emit && isNonBlankString(step.thinking)) {
       this.emitChildItem(
@@ -1089,22 +1112,18 @@ class ActivityGeneration {
     });
   }
 
-  private finishFailedPlannerTurn(ctx: StepContext, toolCallCount: number): void {
+  private finishCanceledPlannerTurn(ctx: StepContext): void {
     const { childOwner, stepStatus, emit } = ctx;
     if (
       !childOwner ||
       childOwner.kind !== "subagent" ||
       !emit ||
       childOwner.lifecycle.phase !== "running" ||
-      toolCallCount > 0
+      stepStatus !== "CANCELED"
     ) {
       return;
     }
-    if (stepStatus === "CANCELED") {
-      this.finishChildTurn(childOwner, "canceled", childOwner.lifecycle.lastError);
-    } else if (stepStatus === "ERROR") {
-      this.finishChildTurn(childOwner, "failed", childOwner.lifecycle.lastError);
-    }
+    this.finishChildTurn(childOwner, "canceled");
   }
 
   private async processGenericStep(ctx: StepContext): Promise<void> {
@@ -1244,7 +1263,11 @@ class ActivityGeneration {
     await this.drainChildLines(child, null);
   }
 
-  private async drainChildLines(child: ChildState, idleTimestamp: number | null): Promise<boolean> {
+  private async drainChildLines(
+    child: ChildState,
+    idleTimestamp: number | null,
+    failure?: { reason?: string },
+  ): Promise<boolean> {
     if (!isOpenChild(child) || !this.isActive()) return false;
     let crossed = false;
     let lines = await child.reader.readNewLines(this.controller.signal);
@@ -1255,13 +1278,7 @@ class ActivityGeneration {
         const step = parseRawStep(line);
         if (!step) continue;
         if (isIdleFollowUpStep(step, idleTimestamp, crossed)) {
-          if (child.lifecycle.phase === "running") {
-            this.finishChildTurn(
-              child,
-              plannerTerminalState(child.lifecycle.lastPlannerStatus),
-              child.lifecycle.lastError,
-            );
-          }
+          this.settleRunningChild(child, failure);
           crossed = true;
         }
         await this.processStep(child, step, { emit: true });

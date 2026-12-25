@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -1549,4 +1549,96 @@ for (const sender of ["system", "other"]) test(`idle notice with trailing respon
   assert.equal(snapshot.subagents.length, 1);
   assert.equal(snapshot.subagents[0]?.conversationId, "sub-idle-1");
   assert.equal(snapshot.subagents[0]?.status, sender === "system" ? "idle" : "running");
+});
+
+for (const sender of ["system", "other"]) test(`error notice settles subagent on board only for system sender: sender=${sender}`, async () => {
+  const appDataDir = path.join(TMP_ROOT, "error-notice-board-app-" + sender);
+  const sessionId = "error-notice-board";
+  const rootTranscript = transcriptPath(appDataDir, sessionId);
+
+  await writeFileEnsured(
+    rootTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: '"Worker"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        content: 'Created the following subagent:\n{"conversationId":"sub-err-1"}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        content:
+          `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:05Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH ` +
+          'content=The subagent Worker with id "sub-err-1" encountered an error and has either stopped or failed to start execution: RESOURCE_EXHAUSTED',
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const snapshot = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snapshot);
+  assert.equal(snapshot.subagents.length, 1);
+  assert.equal(snapshot.subagents[0]?.status, sender === "system" ? "idle" : "running");
+});
+
+test("replied subagent stays running through retryable PLANNER_RESPONSE ERROR on board", async () => {
+  const appDataDir = path.join(TMP_ROOT, "retry-board-app");
+  const sessionId = "retry-board";
+  const rootTranscript = transcriptPath(appDataDir, sessionId);
+  const childTranscript = transcriptPath(appDataDir, "sub-retry-1");
+
+  await writeFileEnsured(
+    rootTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: '"Engineer"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        content: 'Created the following subagent:\n{"conversationId":"sub-retry-1"}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=sub-retry-1\ncontent=Progress\n</SYSTEM_MESSAGE>",
+      }),
+    ].join("\n") + "\n",
+  );
+  await writeFileEnsured(
+    childTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        error: "stream reading error: unexpected EOF",
+        tool_calls: [{ name: "edit_file", args: { Path: '"/a.ts"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "ERROR_MESSAGE",
+        status: "DONE",
+        error: "API error (attempt 1): stream reading error: unexpected EOF",
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const retrying = await readSwarmBoardState(appDataDir, sessionId);
+  assert.equal(retrying?.subagents[0]?.status, "running");
+
+  await appendFile(
+    childTranscript,
+    JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "DONE" }) + "\n",
+  );
+  const completed = await readSwarmBoardState(appDataDir, sessionId);
+  assert.equal(completed?.subagents[0]?.status, "idle");
 });

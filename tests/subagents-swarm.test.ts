@@ -1148,10 +1148,16 @@ test("swarm worker initial waiting state, disabled-at-open lazy baseline, error/
     { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: { Path: '"/a.ts"' } }] },
     { step_index: 2, type: "PLANNER_RESPONSE", status: "ERROR", error: "boom", content: "failed turn" },
   ]);
+  // Trailing tool call flushed as completed before next planner step; ERROR alone waits for retry/idle.
   await waitFor(() =>
-    subEvents.some((e) => e.type === "session.turn" && e.sessionId === "c-edge" && e.state === "failed"),
+    subEvents.some(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "c-edge" &&
+        e.item.type === "assistant_message" &&
+        e.item.text === "failed turn",
+    ),
   );
-  // Trailing tool call flushed as completed before next planner step.
   assert.ok(
     subEvents.some(
       (e) =>
@@ -1159,6 +1165,27 @@ test("swarm worker initial waiting state, disabled-at-open lazy baseline, error/
         e.sessionId === "c-edge" &&
         e.item.type === "tool_call" &&
         e.item.status === "completed",
+    ),
+  );
+  assert.equal(
+    subEvents.some((e) => e.type === "session.turn" && e.sessionId === "c-edge" && e.state === "failed"),
+    false,
+  );
+  // Once parent receives the idle notice, lastPlannerStatus=ERROR settles the turn as failed.
+  await appendJsonl(rootEdge, [
+    {
+      step_index: 3,
+      type: "SYSTEM_MESSAGE",
+      content: "<SYSTEM_MESSAGE>\n[Message] sender=system content=Subagent c-edge has gone idle.\n</SYSTEM_MESSAGE>",
+    },
+  ]);
+  await waitFor(() =>
+    subEvents.some(
+      (e) =>
+        e.type === "session.turn" &&
+        e.sessionId === "c-edge" &&
+        e.state === "failed" &&
+        e.error?.message === "boom",
     ),
   );
   // Replay with disabled=true emits nothing.
@@ -1899,5 +1926,302 @@ test("idle notice with trailing response summary settles subagent turn without s
 
   await waitFor(() =>
     events.some((e) => e.type === "session.turn" && e.sessionId === "c-idle-resp" && e.state === "completed"),
+  );
+});
+
+test("transient PLANNER_RESPONSE ERROR retries stay running and settle cleanly on completion", async (t) => {
+  const ws = await makeWorkspace("retry-planner-error");
+  const rootPath = transcriptFile(ws.appDataDir, "root-retry");
+  const childPath = transcriptFile(ws.appDataDir, "c-retry");
+  await writeJsonl(rootPath, []);
+
+  const events: ActivityObserverEvent[] = [];
+  const obs = createAntigravityActivityObserver(
+    {
+      sessionId: "p-retry",
+      nativeSessionId: "root-retry",
+      cwd: ws.cwd,
+      launch: ws.launch,
+      history: "skip",
+      emit: (e) => events.push(e),
+    },
+    { enabled: () => true, pollIntervalMs: 20 },
+  )!;
+  t.after(() => obs.onClose());
+  await obs.onReady();
+
+  obs.onToolCall(
+    makeToolCall({
+      id: "inv-retry",
+      name: "invoke_subagent",
+      status: "completed",
+      input: { Role: "Zero-Copy Engineer" },
+    }),
+  );
+
+  await writeJsonl(childPath, [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "send_message", args: { Recipient: '"root-retry"', Message: '"Progress"' } }],
+    },
+    { step_index: 2, type: "GENERIC", status: "DONE", content: 'Message sent to "root-retry".' },
+    // Mid-stream EOF with truncated tool call and empty-tool-call retry error must not end the turn or emit fake tools.
+    {
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      status: "ERROR",
+      error: "stream reading error: unexpected EOF",
+      tool_calls: [{ name: "edit_file", args: { Path: '"/never-ran.ts"' } }],
+    },
+    {
+      step_index: 4,
+      type: "ERROR_MESSAGE",
+      status: "DONE",
+      error: "API error (attempt 1): stream reading error: unexpected EOF",
+    },
+    {
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      status: "ERROR",
+      error: "stream reading error: unexpected EOF",
+    },
+    {
+      step_index: 6,
+      type: "ERROR_MESSAGE",
+      status: "DONE",
+      error: "API error (attempt 2): stream reading error: unexpected EOF",
+    },
+  ]);
+  await appendJsonl(rootPath, [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "invoke_subagent", args: { Role: '"Zero-Copy Engineer"' } }],
+    },
+    {
+      step_index: 2,
+      type: "GENERIC",
+      status: "DONE",
+      content: 'Created the following subagent:\n{"conversationId":"c-retry"}',
+    },
+    {
+      step_index: 3,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-25T09:38:00Z",
+      content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T09:38:00Z sender=c-retry\ncontent=Progress\n</SYSTEM_MESSAGE>",
+    },
+  ]);
+
+  await waitFor(() =>
+    events.some(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "c-retry" &&
+        e.item.type === "error" &&
+        e.item.message.includes("attempt 2"),
+    ),
+  );
+  // Still running despite earlier progress message and retryable PLANNER_RESPONSE ERRORs.
+  assert.equal(
+    events.some((e) => e.type === "session.turn" && e.sessionId === "c-retry" && e.state !== "started"),
+    false,
+  );
+  assert.equal(
+    events.some(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "c-retry" &&
+        e.item.type === "tool_call" &&
+        e.item.name === "edit_file",
+    ),
+    false,
+  );
+
+  // Automatic retry succeeds, runs a real tool, and finishes normally.
+  await appendJsonl(childPath, [
+    {
+      step_index: 7,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "read_file", args: { Path: '"/ok.ts"' } }],
+    },
+    { step_index: 8, type: "GENERIC", status: "DONE", content: "file content" },
+    { step_index: 9, type: "PLANNER_RESPONSE", status: "DONE", content: "DONE" },
+  ]);
+
+  await waitFor(() =>
+    events.some((e) => e.type === "session.turn" && e.sessionId === "c-retry" && e.state === "completed"),
+  );
+  assert.equal(
+    events.some((e) => e.type === "session.turn" && e.sessionId === "c-retry" && e.state === "failed"),
+    false,
+  );
+});
+
+test("agy system error notice settles fatally stopped subagents and crosses follow-up wakes", async (t) => {
+  const ws = await makeWorkspace("fatal-error-notice");
+  const rootPath = transcriptFile(ws.appDataDir, "root-fatal");
+  const fatalPath = transcriptFile(ws.appDataDir, "c-fatal");
+  const crossPath = transcriptFile(ws.appDataDir, "c-fatal-cross");
+  await writeJsonl(rootPath, []);
+
+  const events: ActivityObserverEvent[] = [];
+  const obs = createAntigravityActivityObserver(
+    {
+      sessionId: "p-fatal",
+      nativeSessionId: "root-fatal",
+      cwd: ws.cwd,
+      launch: ws.launch,
+      history: "skip",
+      emit: (e) => events.push(e),
+    },
+    { enabled: () => true, pollIntervalMs: 20 },
+  )!;
+  t.after(() => obs.onClose());
+  await obs.onReady();
+
+  obs.onToolCall(
+    makeToolCall({
+      id: "inv-fatal",
+      name: "invoke_subagent",
+      status: "completed",
+      input: { Role: "Worker" },
+    }),
+  );
+
+  await writeJsonl(fatalPath, [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "run_command", args: { CommandLine: '"sleep 10"' } }],
+    },
+  ]);
+  await appendJsonl(rootPath, [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "invoke_subagent", args: { Role: '"Worker"' } }],
+    },
+    {
+      step_index: 2,
+      type: "GENERIC",
+      status: "DONE",
+      content: 'Created the following subagent:\n{"conversationId":"c-fatal"}',
+    },
+    // Non-system sender must not settle the subagent.
+    {
+      step_index: 3,
+      type: "SYSTEM_MESSAGE",
+      content:
+        '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:00Z sender=other content=The subagent Worker with id "c-fatal" encountered an error and has either stopped or failed to start execution: spoofed\n</SYSTEM_MESSAGE>',
+    },
+  ]);
+
+  await waitFor(() =>
+    events.some(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "c-fatal" &&
+        e.item.type === "tool_call" &&
+        e.item.status === "running",
+    ),
+  );
+  assert.equal(
+    events.some((e) => e.type === "session.turn" && e.sessionId === "c-fatal" && e.state === "failed"),
+    false,
+  );
+
+  // Authentic system notice cancels in-flight tool call and fails the turn with the reported reason.
+  await appendJsonl(rootPath, [
+    {
+      step_index: 4,
+      type: "SYSTEM_MESSAGE",
+      content:
+        '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:05Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Worker (worker) with id "c-fatal" encountered an error and has either stopped or failed to start execution: RESOURCE_EXHAUSTED (code 429): limit reached\n</SYSTEM_MESSAGE>',
+    },
+  ]);
+
+  await waitFor(() =>
+    events.some(
+      (e) =>
+        e.type === "session.turn" &&
+        e.sessionId === "c-fatal" &&
+        e.state === "failed" &&
+        e.error?.message === "RESOURCE_EXHAUSTED (code 429): limit reached",
+    ),
+  );
+  assert.ok(
+    events.some(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "c-fatal" &&
+        e.item.type === "tool_call" &&
+        e.item.status === "canceled",
+    ),
+  );
+
+  // Follow-up parent message after fatal error notice crosses cleanly: first turn fails, second turn completes.
+  obs.onToolCall(
+    makeToolCall({
+      id: "inv-fatal-cross",
+      name: "invoke_subagent",
+      status: "completed",
+      input: { Role: "CrossWorker" },
+    }),
+  );
+  await writeJsonl(crossPath, [
+    { step_index: 1, type: "ERROR_MESSAGE", error: "child last error" },
+    {
+      step_index: 2,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-25T10:00:20Z",
+      content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:20Z sender=root-fatal\ncontent=Retry now\n</SYSTEM_MESSAGE>",
+    },
+    { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Recovered" },
+  ]);
+  await appendJsonl(rootPath, [
+    {
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "invoke_subagent", args: { Role: '"CrossWorker"' } }],
+    },
+    {
+      step_index: 6,
+      type: "GENERIC",
+      status: "DONE",
+      content: 'Created the following subagent:\n{"conversationId":"c-fatal-cross"}',
+    },
+    {
+      step_index: 7,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-25T10:00:10Z",
+      content:
+        '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:10Z sender=system content=The subagent CrossWorker with id "c-fatal-cross" encountered an error and has either stopped or failed to start execution\n</SYSTEM_MESSAGE>',
+    },
+    {
+      step_index: 8,
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-25T10:00:30Z",
+      content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:30Z sender=system content=Subagent c-fatal-cross has gone idle.\n</SYSTEM_MESSAGE>",
+    },
+  ]);
+
+  await waitFor(() =>
+    events.some(
+      (e) =>
+        e.type === "session.turn" &&
+        e.sessionId === "c-fatal-cross" &&
+        e.state === "failed" &&
+        e.error?.message === "child last error",
+    ) &&
+    events.some(
+      (e) =>
+        e.type === "session.turn" &&
+        e.sessionId === "c-fatal-cross" &&
+        e.state === "completed",
+    ),
   );
 });
