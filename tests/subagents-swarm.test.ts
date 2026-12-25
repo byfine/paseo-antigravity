@@ -2312,7 +2312,17 @@ test("each fatal notice crosses only one wake in a three-turn batch", async (t) 
   ]);
 });
 
+const list = (seconds: number) => [
+  { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }] },
+  {
+    type: "GENERIC", status: "DONE",
+    content: `Completed At: 2026-12-25T10:00:${seconds}Z\nYou have 1 active subagent(s):\n[{"conversationId":"worker","state":"idle"}]`,
+  },
+];
+
 for (const source of ["fatal", "idle", "list"] as const) {
+  const late = source === "list" ? list(10) : [source === "fatal" ? fatal(10, "late") : idle(10)];
+
   test(`late ${source} cannot settle a newer wake or interrupt its tool`, async (t) => {
     const poll = await observeTurns(t);
     const running = [
@@ -2326,19 +2336,31 @@ for (const source of ["fatal", "idle", "list"] as const) {
       message("root", 5, "Out of order"),
     ]), running);
 
-    const list = (seconds: number) => [
-      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }] },
-      {
-        type: "GENERIC", status: "DONE",
-        content: `Completed At: 2026-12-25T10:00:${seconds}Z\nYou have 1 active subagent(s):\n[{"conversationId":"worker","state":"idle"}]`,
-      },
-    ];
-    const late = source === "list" ? list(10) : [source === "fatal" ? fatal(10, "late") : idle(10)];
     assert.deepEqual(await poll(late, [message("root", 30, "Steer")]), [...running, "Steer"]);
     const fresh = source === "list" ? list(50) : [idle(50)];
     assert.deepEqual(await poll(fresh, [
       { type: "GENERIC", status: "DONE", content: "file contents" }, done,
     ]), [...running, "Steer", "worker:call:2:0 completed", "Recovered", "worker:turn:2 completed"]);
+  });
+
+  test(`late ${source} cannot settle a running parent after a nested report`, async (t) => {
+    const poll = await observeTurns(t);
+    const running = [
+      "worker:turn:1 started", "worker:call:0:0 running", "worker:call:0:0 completed",
+      "worker:call:3:0 running",
+    ];
+    assert.deepEqual(await poll([], [
+      ...spawnSteps("nested"), message("nested", 20, "Report"),
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
+      message("nested", 5, "Older report"),
+    ]), running);
+    assert.deepEqual(await poll(late, []), running);
+    // The pending-tool guard alone must not mask a stale idle/list once the result arrives.
+    const finishedTool = [...running, "worker:call:3:0 completed", "Recovered"];
+    assert.deepEqual(await poll(late, [
+      { type: "GENERIC", status: "DONE", content: "file contents" }, done,
+    ]), finishedTool);
+    assert.deepEqual(await poll([idle(50)], []), [...finishedTool, "worker:turn:1 completed"]);
   });
 }
 
@@ -2351,14 +2373,28 @@ test("stale notice must not drain a wake needed by the next valid notice", async
   ]);
 });
 
-test("a timestamped steer during a tool call stays in the same turn", async (t) => {
+for (const source of ["progress only", "idle", "list"]) {
+  test(`a timestamped steer during a tool call stays in the same turn (${source})`, async (t) => {
+    const poll = await observeTurns(t);
+    const notices = source === "list" ? list(10) : source === "idle" ? [idle(10)] : [];
+    assert.deepEqual(await poll([message("worker", 5, "Progress"), ...notices], [
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
+      message("root", 20, "Steer"), { type: "GENERIC", status: "DONE", content: "file contents" }, done,
+    ]), [
+      "worker:turn:1 started", "worker:call:0:0 running", "Steer",
+      "worker:call:0:0 completed", "Recovered", "worker:turn:1 completed",
+    ]);
+  });
+}
+
+test("a fatal notice before a steer still cancels the pending tool and fails the old turn", async (t) => {
   const poll = await observeTurns(t);
-  assert.deepEqual(await poll([message("worker", 5, "Progress")], [
+  assert.deepEqual(await poll([message("worker", 5, "Progress"), fatal(10, "stopped"), idle(30)], [
     { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
-    message("root", 20, "Steer"), { type: "GENERIC", status: "DONE", content: "file contents" }, done,
+    message("root", 20, "Retry"), done,
   ]), [
-    "worker:turn:1 started", "worker:call:0:0 running", "Steer",
-    "worker:call:0:0 completed", "Recovered", "worker:turn:1 completed",
+    "worker:turn:1 started", "worker:call:0:0 running", "worker:call:0:0 canceled",
+    "worker:turn:1 failed: stopped", "worker:turn:2 started", "Retry", "Recovered", "worker:turn:2 completed",
   ]);
 });
 

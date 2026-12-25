@@ -970,11 +970,18 @@ class ActivityGeneration {
     const msgTimestamp = messageTimestamp(content) ?? parseIsoTimestamp(step.created_at);
     await this.drainChildLines(sentChild, { progressTimestamp: msgTimestamp });
     if (isTurnSettled(sentChild)) this.finishChildTurn(sentChild, "completed");
-    const waking = this.children.get(owner.id);
-    if (waking && waking.kind === "subagent" && waking.lifecycle.phase === "idle") {
-      this.startChildTurn(waking, msgTimestamp);
-    }
+    if (ctx.childOwner) this.wakeOrAdvanceTurn(ctx.childOwner, msgTimestamp);
     return true;
+  }
+
+  private wakeOrAdvanceTurn(child: ChildState, timestamp: number | null): void {
+    if (child.kind !== "subagent") return;
+    if (child.lifecycle.phase === "idle") {
+      this.startChildTurn(child, timestamp);
+    } else if (child.lifecycle.phase === "running" && timestamp !== null) {
+      const existing = child.lifecycle.wakeTimestamp;
+      child.lifecycle.wakeTimestamp = existing === null ? timestamp : Math.max(existing, timestamp);
+    }
   }
 
   private isChildWakeStep(child: ChildState, step: RawTranscriptStep): boolean {
@@ -1000,16 +1007,7 @@ class ActivityGeneration {
   private handleParentMessage(ctx: StepContext, sender: string, content: string): void {
     const { childOwner, step, stepIndex, timestamp, emit } = ctx;
     if (!childOwner || !emit || !this.isAncestorSender(childOwner, sender)) return;
-    const wakeTimestamp = messageTimestamp(content) ?? parseIsoTimestamp(step.created_at);
-    if (childOwner.kind === "subagent") {
-      if (childOwner.lifecycle.phase === "idle") {
-        this.startChildTurn(childOwner, wakeTimestamp);
-      } else if (childOwner.lifecycle.phase === "running" && wakeTimestamp !== null) {
-        const existing = childOwner.lifecycle.wakeTimestamp;
-        childOwner.lifecycle.wakeTimestamp = existing === null
-          ? wakeTimestamp : Math.max(existing, wakeTimestamp);
-      }
-    }
+    this.wakeOrAdvanceTurn(childOwner, messageTimestamp(content) ?? parseIsoTimestamp(step.created_at));
     const body = extractSystemMessageBody(content);
     if (!body) return;
     this.emitChildItem(
@@ -1314,7 +1312,12 @@ class ActivityGeneration {
           } else {
             const { idleTimestamp, failure } = boundary;
             if (idleTimestamp !== null && incomingTimestamp !== null && idleTimestamp < incomingTimestamp) {
-              if (!isStaleNotice(child, idleTimestamp)) this.settleRunningChild(child, failure);
+              if (
+                !isStaleNotice(child, idleTimestamp) &&
+                (failure !== undefined || child.pendingToolCalls.length === 0)
+              ) {
+                this.settleRunningChild(child, failure);
+              }
               crossed = true;
             }
           }
