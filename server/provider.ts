@@ -44,6 +44,11 @@ import {
   type ActivityObserverEvent,
 } from "./subagents";
 
+// Newer host registration fields, kept local so the 0.17.3 SDK remains supported.
+type CompatibleRegistration = ProviderRegistration & {
+  catalogRefresh?: "background" | "on_demand";
+};
+
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
 interface RequestState {
   type: ProviderInput["type"];
@@ -113,7 +118,7 @@ export function provider(
     createTransport?: typeof createTransport;
     prepareHelper?: () => Promise<unknown>;
   } = {},
-): ProviderRegistration {
+): CompatibleRegistration {
   const id = testOptions.id ?? DEFAULT_PROVIDER_ID;
   const label = testOptions.label ?? "Better Paseo Antigravity";
   const prepareHelper =
@@ -128,6 +133,7 @@ export function provider(
       ? {}
       : { requiresConfiguration: testOptions.requiresConfiguration }),
     command: ["agy", "acp", "--disable-telemetry"],
+    catalogRefresh: "on_demand",
     getCatalogCacheKey: id === DEFAULT_PROVIDER_ID ? getCatalogCacheKey : createCatalogCacheKey(id),
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity",
     installation: {
