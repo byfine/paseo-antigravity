@@ -1,4 +1,7 @@
 import test from "node:test";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import type { Writable } from "node:stream";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createTransport } from "../server/transport.ts";
@@ -8,6 +11,51 @@ const make = (code: string) =>
     { cwd: process.cwd(), env: {} },
     () => {},
   );
+
+for (const mode of ["blocked", "error", "sync", "success", "reuse"]) {
+  test(`approval stdin delivery: ${mode}`, { timeout: 5000 }, async test => {
+    // Control only the fixture pipe's callback, independently of OS buffer sizes.
+    const spawn = test.mock.method(childProcess, "spawn");
+    syncBuiltinESMExports();
+    let t: ReturnType<typeof make>;
+    try {
+      t = make("process.stdin.resume()");
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+    test.after(() => t.close());
+    const child = spawn.mock.calls[0].result!;
+    const stdin = child.stdio[process.platform === "win32" ? 3 : 0] as Writable;
+    const writer = t.stream.writable.getWriter();
+    const ask = { jsonrpc: "2.0", id: "p", method: "elicitation/create", params: { sessionId: "s" } } as const;
+    t.watch.observe("in", ask, Date.now());
+    let finish!: (error?: Error) => void;
+    let entered!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    const write = test.mock.method(stdin, "write", (_data: string, callback: typeof finish) => {
+      entered();
+      if (mode === "sync") throw new Error("PRIVATE");
+      finish = callback;
+      return false;
+    });
+    const sent = writer.write({ jsonrpc: "2.0", id: "p", result: { action: "accept" } });
+    const settled = ["blocked", "error", "sync"].includes(mode) ? assert.rejects(sent, /pipe|closed/) : sent;
+    await writing;
+    assert.equal(t.watch.canContinue(), false);
+    if (mode === "reuse") t.watch.observe("in", ask, Date.now());
+    if (mode === "blocked") await t.close();
+    if (mode !== "sync") finish(mode === "error" ? new Error("PRIVATE") : undefined);
+    await settled;
+    assert.equal(t.watch.canContinue(), mode === "success");
+    if (mode === "reuse") {
+      write.mock.restore();
+      await writer.write({ jsonrpc: "2.0", id: "p", result: { action: "decline" } });
+      assert.equal(t.watch.canContinue(), true);
+    }
+  });
+}
+
 test("flushes final UTF8 frame without newline", async () => {
   const t = make(
     `const x=Buffer.from(JSON.stringify({jsonrpc:'2.0',id:1,result:{text:'中文'}}));process.stdout.write(x.subarray(0,x.length-3));setTimeout(()=>process.stdout.write(x.subarray(x.length-3)),10);`,

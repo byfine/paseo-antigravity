@@ -391,7 +391,8 @@ export function createTransport(
           fail(conflict);
           throw new Error(conflict);
         }
-        watch.observe("out", outbound, Date.now());
+        const approvalWritten = "method" in outbound ? undefined : watch.beginApprovalResponse(outbound);
+        if ("method" in outbound) watch.observe("out", outbound, Date.now());
         const seq = watch.activity.writeStart("method" in outbound ? outbound.method : undefined, Date.now());
         const cancelWritten = "method" in outbound && outbound.method === "session/cancel" &&
           "params" in outbound && outbound.params && typeof outbound.params === "object" &&
@@ -406,7 +407,10 @@ export function createTransport(
             watch.activity.writeEnd(seq, !error, Date.now());
             // A successful local write is not a CLI acknowledgement, but prevents
             // a premature SDK request.completed from hiding a blocked write queue.
-            if (!error && !closed) cancelWritten?.();
+            if (!error && !closed) {
+              cancelWritten?.();
+              approvalWritten?.();
+            }
             if (error) reject(new Error(failure ?? "Antigravity connection is closed."));
             else resolve();
           };
