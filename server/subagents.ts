@@ -1312,12 +1312,12 @@ class ActivityGeneration {
           } else {
             const { idleTimestamp, failure } = boundary;
             if (idleTimestamp !== null && incomingTimestamp !== null && idleTimestamp < incomingTimestamp) {
-              if (
-                !isStaleNotice(child, idleTimestamp) &&
-                (failure !== undefined || child.pendingToolCalls.length === 0)
-              ) {
-                this.settleRunningChild(child, failure);
+              if (failure === undefined && child.pendingToolCalls.length > 0) {
+                // A later fatal notice may still need this wake to end the interrupted turn.
+                child.pendingLines = { lines, index: i };
+                return false;
               }
+              if (!isStaleNotice(child, idleTimestamp)) this.settleRunningChild(child, failure);
               crossed = true;
             }
           }

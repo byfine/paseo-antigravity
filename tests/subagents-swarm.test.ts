@@ -2374,9 +2374,10 @@ test("stale notice must not drain a wake needed by the next valid notice", async
 });
 
 for (const source of ["progress only", "idle", "list"]) {
+  const notices = source === "list" ? list(10) : source === "idle" ? [idle(10)] : [];
+
   test(`a timestamped steer during a tool call stays in the same turn (${source})`, async (t) => {
     const poll = await observeTurns(t);
-    const notices = source === "list" ? list(10) : source === "idle" ? [idle(10)] : [];
     assert.deepEqual(await poll([message("worker", 5, "Progress"), ...notices], [
       { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
       message("root", 20, "Steer"), { type: "GENERIC", status: "DONE", content: "file contents" }, done,
@@ -2385,18 +2386,19 @@ for (const source of ["progress only", "idle", "list"]) {
       "worker:call:0:0 completed", "Recovered", "worker:turn:1 completed",
     ]);
   });
-}
 
-test("a fatal notice before a steer still cancels the pending tool and fails the old turn", async (t) => {
-  const poll = await observeTurns(t);
-  assert.deepEqual(await poll([message("worker", 5, "Progress"), fatal(10, "stopped"), idle(30)], [
-    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
-    message("root", 20, "Retry"), done,
-  ]), [
-    "worker:turn:1 started", "worker:call:0:0 running", "worker:call:0:0 canceled",
-    "worker:turn:1 failed: stopped", "worker:turn:2 started", "Retry", "Recovered", "worker:turn:2 completed",
-  ]);
-});
+  test(`a fatal notice still cancels the pending tool before the retry wake (${source})`, async (t) => {
+    const poll = await observeTurns(t);
+    const failure = fatal(source === "progress only" ? 10 : 15, "stopped");
+    assert.deepEqual(await poll([message("worker", 5, "Progress"), ...notices, failure, idle(30)], [
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file", args: {} }] },
+      message("root", 20, "Retry"), done,
+    ]), [
+      "worker:turn:1 started", "worker:call:0:0 running", "worker:call:0:0 canceled",
+      "worker:turn:1 failed: stopped", "worker:turn:2 started", "Retry", "Recovered", "worker:turn:2 completed",
+    ]);
+  });
+}
 
 test("ordinary polling resumes an undated mid-turn steer without splitting or dropping it", async (t) => {
   const poll = await observeTurns(t);
