@@ -1,5 +1,21 @@
 # Better Paseo Antigravity validation
 
+## 0.18.0 release: simplify ACP lifecycle and preserve reliability fixes
+
+Local macOS, Node `24.18.0`, pnpm `10.33.2`: `pnpm check` passed server/client type checks and both offline coverage suites. `pnpm check:release`, `pnpm check:release --tag v0.18.0` and `git diff --check` passed. All skips were Windows-only Job Object checks.
+
+| SDK | Passed | Failed | Skipped | Lines | Branches | Functions | Per-file gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0.17.3` | 1140 | 0 | 11 | 99.06% | 93.41% | 96.54% | 40/40 |
+| `0.22.0` | 1182 | 0 | 11 | 99.09% | 93.51% | 96.74% | 40/40 |
+
+- On both SDKs, the provider rejects concurrent plain opens and reserves the session ID through a delayed close, even after transport cleanup. A simulated close failure allows reuse after process exit; late `session.closed` and `session.runtime_failed` events leave the new registry entry and pending wire steer intact.
+- Offline provider and mock React Native tests check that enabled, invalid and newer-version legacy settings are ignored. Only the four current settings are registered and displayed; toggles save to their own revisions. Registry tests compare both localized descriptions, setting IDs and defaults.
+- Local ACP subprocesses and SDK fixtures cover steer exit, replacement, duplicate IDs, shutdown, stale diagnostics and a deferred replacement failure after `session.closed`. Watch and controlled stdin tests cover replay tool reactivation, Stop deadlines, fresh SSE silence windows, blocked or failed approval writes and reused JSON-RPC IDs.
+- Temporary transcripts exercise idle notices with trailing responses, non-system senders and the observer's pending-tool guard (#34). Mock rendering checks standalone subagents, stopped/killed workers, waiting workers and working coordinators (#33). These fixes add no monitoring sources, controls or settings.
+- Registration tests check `catalogRefresh: "on_demand"` for default and custom providers (#31). A host-policy fixture exercises shared and per-target discovery, not a live daemon's timer or disk cache.
+- Not verified in this run: real-account CLI exits and manual resume, desktop/mobile Stop and Swarm UI, live catalog persistence, refresh timing and wrapper upgrades, Linux or Windows process cleanup. No plugin was installed or reloaded.
+
 ## 0.17.0 release: ACP crash auto-recovery (Issue #13)
 
 Recovery policy and operator guidance: `docs/crash-recovery.md` at tag `v0.17.0`.

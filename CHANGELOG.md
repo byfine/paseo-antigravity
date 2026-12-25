@@ -1,8 +1,25 @@
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
 ### Removed
 
-- Remove ACP crash auto-recovery and session reconstruction. Existing `crash-recovery` settings are ignored. SSE stall recovery remains available.
+- Remove ACP crash auto-recovery, session reconstruction and the associated settings UI (#13). Existing `crash-recovery` documents are left untouched and ignored. After an unexpected CLI exit, review the reported cause and reopen a saved session manually in Paseo. The plugin never resends the original prompt.
+
+### Fixed
+
+- Reject same-ID session opens while an earlier open or close is pending, with or without the MCP proxy. Late close and failure events from the old transport no longer disrupt a reopened session or its wire steers.
+- Settle each pending wire steer once if its transport exits or is replaced. Duplicate submissions share a pending receipt on the same transport. Provider shutdown releases callers without late receipts, and old transport diagnostics cannot overwrite a reopened session's failure.
+- Preserve SDK replacement failure receipts delivered after `session.closed`.
+- Reactivate unfinished history tools only on explicit live `pending` or `in_progress` updates so Stop and SSE stall recovery account for active work without reviving completed tools.
+- Keep permission and form requests protected until their reply is successfully written to stdin. Late callbacks cannot release a newer request with the same JSON-RPC ID.
+- Recognize system idle notices with a trailing response summary in local subagent tracking and Swarm Board (#34).
+- Show the Swarm composer pill only for Swarm activity, not standalone subagents. Stopped or killed workers alone no longer keep it visible; waiting workers still show `Swarm · idle` (#33).
+
+### Changed
+
+- Request on-demand catalog refresh for default and custom providers (#31). Paseo `>=0.18.2` skips scheduled probes; cache misses, manual Refresh and detected executable changes can still trigger discovery. Paseo `0.17.3` keeps its existing schedule.
+- Clarify session ownership and compatibility exit criteria. Local activity, Swarm Board and its composer integration, and SSE stall recovery are maintenance-only. SSE recovery remains opt-in and requires clean cancellation on the same healthy transport.
 
 ## [0.17.0] - 2026-12-23
 
