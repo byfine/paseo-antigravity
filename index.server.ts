@@ -1,6 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  crashRecoverySettings,
   localActivitySettings,
   mcpLazyProxySettings,
   stallRecoverySettings,
@@ -8,7 +7,6 @@ import {
 } from "./shared/settings";
 import { swarmWatch } from "./shared/swarm";
 import {
-  createCrashRecoverySettingsStore,
   createLocalActivitySettingsStore,
   createMcpProxySettingsStore,
   createRecoverySettingsStore,
@@ -22,7 +20,6 @@ import { Usage } from "./server/usage";
 
 export default function contribute(server: PluginServerContext) {
   const settingsStore = createRecoverySettingsStore(server.registerSettings(stallRecoverySettings));
-  const crashRecoveryStore = createCrashRecoverySettingsStore(server.registerSettings(crashRecoverySettings));
   const usageSettingsStore = createUsageSettingsStore(server.registerSettings(usageQuotaSettings));
   const mcpProxyStore = createMcpProxySettingsStore(server.registerSettings(mcpLazyProxySettings));
   const localActivityStore = createLocalActivitySettingsStore(
@@ -45,7 +42,6 @@ export default function contribute(server: PluginServerContext) {
   function register(id?: string) {
     const registration = provider({
       settingsStore,
-      crashRecoveryStore,
       mcpProxyStore,
       localActivityStore,
       sessionRegistry,
@@ -70,7 +66,6 @@ export default function contribute(server: PluginServerContext) {
     for (const usage of usages) usage.dispose();
     sessionRegistry.clear();
     settingsStore.dispose();
-    crashRecoveryStore.dispose();
     usageSettingsStore.dispose();
     mcpProxyStore.dispose();
     localActivityStore.dispose();

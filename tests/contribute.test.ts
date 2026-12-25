@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,24 +10,22 @@ import type {
   PluginSettings,
   PluginSettingsState,
 } from "@getpaseo/plugin/server";
-import type { ProviderEvent, ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
 import type { SettingsDefinition } from "@getpaseo/plugin";
 import contribute from "../index.server.ts";
 import {
-  CRASH_RECOVERY_DEFAULTS,
   LOCAL_ACTIVITY_DEFAULTS,
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
   USAGE_QUOTA_DEFAULTS,
-  type crashRecoverySettingsSchema,
   type localActivitySettingsSchema,
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
 import { swarmWatch, type SwarmWatchEvent } from "../shared/swarm.ts";
 import type { createSwarmWatchHandler } from "../server/swarm-subscription.ts";
 
-test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
+function temporaryHome(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), "antigravity-home-"));
   const previous = process.env.PASEO_HOME;
   t.after(() => {
@@ -36,6 +34,60 @@ test("registers configured providers with shared settings and owner-scoped usage
     rmSync(home, { recursive: true, force: true });
   });
   process.env.PASEO_HOME = home;
+  return home;
+}
+
+test("startup only registers, subscribes to and reads the four current host settings", async (t) => {
+  temporaryHome(t);
+  const current = {
+    "stall-recovery": STALL_RECOVERY_DEFAULTS,
+    "usage-quota": USAGE_QUOTA_DEFAULTS,
+    "mcp-lazy-proxy": MCP_LAZY_PROXY_DEFAULTS,
+    "local-activity": LOCAL_ACTIVITY_DEFAULTS,
+  };
+  for (const legacy of [
+    { version: 1, values: { enabled: true, maxReconnects: 2 } },
+    { version: 1, values: { enabled: "invalid" } },
+    { version: 2, values: { enabled: true } },
+  ]) {
+    const documents = new Map<string, { version: number; values: unknown }>([
+      ["crash-recovery", legacy],
+    ]);
+    for (const [id, values] of Object.entries(current)) documents.set(id, { version: 1, values });
+    const registered: string[] = [];
+    const subscribed: string[] = [];
+    const reads: string[] = [];
+    const cleanup = contribute({
+      registerSettings({ id, version, schema }: SettingsDefinition) {
+        registered.push(id);
+        return {
+          subscribe() {
+            subscribed.push(id);
+            return () => {};
+          },
+          async read() {
+            reads.push(id);
+            const doc = documents.get(id)!;
+            const parsed = schema.safeParse(doc.values);
+            return doc.version === version && parsed.success
+              ? { status: "ready", revision: id, values: parsed.data }
+              : { status: "invalid", revision: id, error: "Invalid settings" };
+          },
+        };
+      },
+      registerProvider() {},
+      registerUsageSource() {},
+    } as unknown as PluginServerContext);
+    await setImmediate();
+    cleanup();
+    for (const ids of [registered, subscribed, reads]) {
+      assert.deepEqual(ids.sort(), Object.keys(current).sort());
+    }
+  }
+});
+
+test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
+  const home = temporaryHome(t);
   const names = ["alpha", "build-bot", "demo-1", "lab", "qa", "research", "work-42"];
   const ids = names.map(name => "better-paseo-antigravity-" + name);
   writeFileSync(join(home, "config.json"), JSON.stringify({
@@ -46,7 +98,6 @@ test("registers configured providers with shared settings and owner-scoped usage
   const registeredSettings: SettingsDefinition[] = [];
   const handledContracts: unknown[] = [];
   let watch!: ReturnType<typeof createSwarmWatchHandler>;
-  let emitCrashState!: (state: PluginSettingsState<typeof crashRecoverySettingsSchema>) => void;
   let emitActivityState!: (state: PluginSettingsState<typeof localActivitySettingsSchema>) => void;
   let unsubscribed = 0;
   let emitUsageState:
@@ -64,9 +115,7 @@ test("registers configured providers with shared settings and owner-scoped usage
               ? { ...MCP_LAZY_PROXY_DEFAULTS }
               : definition.id === "local-activity"
                 ? { ...LOCAL_ACTIVITY_DEFAULTS }
-                : definition.id === "crash-recovery"
-                  ? { ...CRASH_RECOVERY_DEFAULTS }
-                  : { ...STALL_RECOVERY_DEFAULTS };
+                : { ...STALL_RECOVERY_DEFAULTS };
         return {
           read: async () => ({
             status: "ready" as const,
@@ -76,8 +125,6 @@ test("registers configured providers with shared settings and owner-scoped usage
           subscribe: (listener: (state: unknown) => void) => {
             if (definition.id === "usage-quota") {
               emitUsageState = listener as typeof emitUsageState;
-            } else if (definition.id === "crash-recovery") {
-              emitCrashState = listener;
             } else if (definition.id === "local-activity") {
               emitActivityState = listener;
             }
@@ -118,7 +165,6 @@ test("registers configured providers with shared settings and owner-scoped usage
     registeredSettings.map((s) => ({ id: s.id, scope: s.scope, version: s.version })),
     [
       { id: "stall-recovery", scope: "host", version: 1 },
-      { id: "crash-recovery", scope: "host", version: 1 },
       { id: "usage-quota", scope: "host", version: 1 },
       { id: "mcp-lazy-proxy", scope: "host", version: 1 },
       { id: "local-activity", scope: "host", version: 1 },
@@ -186,42 +232,6 @@ test("registers configured providers with shared settings and owner-scoped usage
     assert.equal(typeof custom.getCatalogCacheKey, "function");
   }
 
-  await t.test("host crash setting controls both the default and a custom registration", async t => {
-    const fixture = fileURLToPath(new URL("./crash-fixture.mjs", import.meta.url));
-    const sessions = await Promise.all(providers.slice(0, 2).map(async registration => {
-      const c = await registration.connect({
-        versions: [1], capabilities: ["session.persistence", "prompt.message"],
-        launch: { command: process.execPath, args: [fixture, "acp"],
-          env: { HOME: home, TRACE: join(home, registration.id + ".trace") } },
-      });
-      t.after(() => c.close());
-      const events: ProviderEvent[] = [];
-      c.onEvent(event => events.push(event));
-      const wait = async (matches: (event: ProviderEvent) => boolean) => {
-        for (let i = 0; i < 500; i++) {
-          if (events.some(matches)) return;
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        assert.fail("missing provider event: " + events.map(e => e.type).join(", "));
-      };
-      return { c, events, wait };
-    }));
-    emitCrashState({ status: "ready", revision: "on", values: { enabled: true, maxReconnects: 1 } });
-    await Promise.all(sessions.map(async ({ c, wait }) => {
-      await c.send({ type: "session.open", sessionId: "s", requestId: "open", history: "skip",
-        config: { cwd: home, env: {}, mcpServers: {}, settings: {}, persist: true } });
-      await wait(e => e.type === "session.ready");
-      await c.send({ type: "session.prompt", sessionId: "s", prompt: { clientMessageId: "first", delivery: "auto",
-        input: { type: "message", content: [{ type: "text", text: "fixture" }] } } });
-      await wait(e => e.type === "session.notice" && e.notice.id === "antigravity-crash-reconnecting");
-    }));
-    emitCrashState({ status: "invalid", revision: "broken", error: "invalid file" });
-    for (const { events, wait } of sessions) {
-      await wait(e => e.type === "session.closed");
-      assert.deepEqual(events.flatMap(e => e.type === "session.turn" ? [e.state] : []), ["started", "failed"]);
-    }
-  });
-
   assert.equal(usageSources.length, providers.length);
   const usageSource = usageSources[0]!;
   const fixture = fileURLToPath(new URL("./fixture.mjs", import.meta.url));
@@ -277,7 +287,7 @@ test("registers configured providers with shared settings and owner-scoped usage
   assert.equal(typeof cleanup, "function");
   assert.equal(unsubscribed, 0);
   await cleanup();
-  assert.equal(unsubscribed, 5);
+  assert.equal(unsubscribed, 4);
   // Disposed usage source never discovers or fetches.
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
   for (const source of usageSources) {

@@ -18,12 +18,6 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  CRASH_RECOVERY_DEFAULTS,
-  MAX_RECONNECTS_MAX,
-  MAX_RECONNECTS_MIN,
-  crashRecoverySettings,
-  type crashRecoverySettingsSchema,
-  parseMaxReconnects,
   DIRECT_TOOLS_MAX,
   MAX_CONTINUATIONS_MAX,
   MAX_CONTINUATIONS_MIN,
@@ -245,97 +239,6 @@ function UsageQuotaSection({ theme, layout, settings }: UsageQuotaSectionProps) 
   );
 }
 
-function useRecoveryStyles(
-  { theme, layout }: Pick<PluginSurfaceProps, "theme" | "layout">,
-  canSaveParams: boolean, saving: boolean, isDefaultParams: boolean,
-) {
-  return useMemo(
-    () => ({
-      root: {
-        gap: layout.compact ? 12 : 16,
-      },
-      actionsRow: {
-        flexDirection: (layout.compact ? "column" : "row") as "column" | "row",
-        gap: 8,
-        marginTop: 8,
-      },
-      primaryButton: {
-        backgroundColor: canSaveParams ? theme.colors.accent : theme.colors.surface2,
-        paddingHorizontal: 14,
-        paddingVertical: 9,
-        borderRadius: 8,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-      },
-      primaryButtonText: {
-        color: canSaveParams ? theme.colors.accentForeground : theme.colors.foregroundMuted,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      secondaryButton: {
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        paddingHorizontal: 14,
-        paddingVertical: 9,
-        borderRadius: 8,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        opacity: saving || isDefaultParams ? 0.5 : 1,
-      },
-      secondaryButtonText: {
-        color: theme.colors.foreground,
-        fontSize: 13,
-        fontWeight: "500" as const,
-      },
-      footerText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 12,
-        lineHeight: 18,
-      },
-    }),
-    [theme, layout.compact, canSaveParams, saving, isDefaultParams],
-  );
-}
-
-function RecoveryButtons({ styles, canSave, saving, isDefault, resetLabel, onSave, onReset }: {
-  styles: ReturnType<typeof useRecoveryStyles>;
-  canSave: boolean;
-  saving: boolean;
-  isDefault: boolean;
-  resetLabel: string;
-  onSave(): void;
-  onReset(): void;
-}) {
-  const { t, locale } = useTranslation(messages);
-  return (
-    <View style={styles.actionsRow}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ disabled: !canSave }}
-        disabled={!canSave}
-        onPress={onSave}
-        style={styles.primaryButton}
-      >
-        <Text accessibilityLanguage={locale} style={styles.primaryButtonText}>
-          {saving ? t("savingButton") : t("saveButton")}
-        </Text>
-      </Pressable>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ disabled: saving || isDefault }}
-        disabled={saving || isDefault}
-        onPress={onReset}
-        style={styles.secondaryButton}
-      >
-        <Text accessibilityLanguage={locale} style={styles.secondaryButtonText}>
-          {resetLabel}
-        </Text>
-      </Pressable>
-    </View>
-  );
-}
-
 interface ReadyViewProps extends PluginSurfaceProps {
   values: StallRecoverySettings;
   revision: string;
@@ -483,7 +386,53 @@ function ReadySettingsView({
     setReloadSyncTick((n) => n + 1);
   };
 
-  const styles = useRecoveryStyles({ theme, layout }, canSaveParams, saving, isDefaultParams);
+  const styles = useMemo(
+    () => ({
+      root: {
+        gap: layout.compact ? 12 : 16,
+      },
+      actionsRow: {
+        flexDirection: (layout.compact ? "column" : "row") as "column" | "row",
+        gap: 8,
+        marginTop: 8,
+      },
+      primaryButton: {
+        backgroundColor: canSaveParams ? theme.colors.accent : theme.colors.surface2,
+        paddingHorizontal: 14,
+        paddingVertical: 9,
+        borderRadius: 8,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+      },
+      primaryButtonText: {
+        color: canSaveParams ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+        fontSize: 13,
+        fontWeight: "600" as const,
+      },
+      secondaryButton: {
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        paddingHorizontal: 14,
+        paddingVertical: 9,
+        borderRadius: 8,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        opacity: saving || isDefaultParams ? 0.5 : 1,
+      },
+      secondaryButtonText: {
+        color: theme.colors.foreground,
+        fontSize: 13,
+        fontWeight: "500" as const,
+      },
+      footerText: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 18,
+      },
+    }),
+    [theme, layout.compact, canSaveParams, saving, isDefaultParams],
+  );
 
   return (
     <View style={styles.root}>
@@ -530,10 +479,30 @@ function ReadySettingsView({
           ) : null}
           {values.enabled ? (
             <SettingsRow label={t("actionsLabel")} hint={t("actionsHint")}>
-              <RecoveryButtons
-                styles={styles} canSave={canSaveParams} saving={saving} isDefault={isDefaultParams}
-                resetLabel={t("resetParamsButton")} onSave={handleSaveParams} onReset={handleResetParams}
-              />
+              <View style={styles.actionsRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: !canSaveParams }}
+                  disabled={!canSaveParams}
+                  onPress={() => void handleSaveParams()}
+                  style={styles.primaryButton}
+                >
+                  <Text accessibilityLanguage={locale} style={styles.primaryButtonText}>
+                    {saving ? t("savingButton") : t("saveButton")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: saving || isDefaultParams }}
+                  disabled={saving || isDefaultParams}
+                  onPress={() => void handleResetParams()}
+                  style={styles.secondaryButton}
+                >
+                  <Text accessibilityLanguage={locale} style={styles.secondaryButtonText}>
+                    {t("resetParamsButton")}
+                  </Text>
+                </Pressable>
+              </View>
             </SettingsRow>
           ) : null}
         </SettingsCard>
@@ -563,18 +532,13 @@ interface StallRecoverySectionProps extends PluginSurfaceProps {
   settings: SettingsState<typeof stallRecoverySettingsSchema>;
 }
 
-type CrashState = SettingsState<typeof crashRecoverySettingsSchema>;
-
-function RecoveryStatus({ settings, title, ...props }: PluginSurfaceProps & {
-  settings: Exclude<CrashState | StallRecoverySectionProps["settings"], { status: "ready" }>;
-  title: string;
-}) {
+function StallRecoverySection({ settings, ...props }: StallRecoverySectionProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
 
   if (settings.status === "loading") {
     return (
-      <SettingsSection title={title}>
+      <SettingsSection title={t("sectionTitle")}>
         <Loading />
       </SettingsSection>
     );
@@ -582,7 +546,7 @@ function RecoveryStatus({ settings, title, ...props }: PluginSurfaceProps & {
 
   if (settings.status === "error") {
     return (
-      <SettingsSection title={title}>
+      <SettingsSection title={t("sectionTitle")}>
         <SettingsCard>
           <SettingsAction
             label={t("loadErrorTitle")}
@@ -596,52 +560,47 @@ function RecoveryStatus({ settings, title, ...props }: PluginSurfaceProps & {
     );
   }
 
-  const handleResetDefaults = async () => {
-    const ok = await settings.reset();
-    if (ok) {
-      toast.show(t("resetDefaultsToast"), { variant: "success" });
-    }
-  };
-  return (
-    <View style={{ gap: props.layout.compact ? 12 : 16 }}>
-      <SettingsSection title={title}>
-        <SettingsCard>
-          <SettingsAction
-            label={t("invalidTitle")}
-            hint={`${t("invalidHint")} (${settings.error})`}
-            actionLabel={t("resetDefaultsButton")}
+  if (settings.status === "invalid") {
+    const handleResetDefaults = async () => {
+      const ok = await settings.reset();
+      if (ok) {
+        toast.show(t("resetDefaultsToast"), { variant: "success" });
+      }
+    };
+    return (
+      <View style={{ gap: props.layout.compact ? 12 : 16 }}>
+        <SettingsSection title={t("sectionTitle")}>
+          <SettingsCard>
+            <SettingsAction
+              label={t("invalidTitle")}
+              hint={`${t("invalidHint")} (${settings.error})`}
+              actionLabel={t("resetDefaultsButton")}
+              disabled={settings.saving}
+              onPress={() => void handleResetDefaults()}
+            />
+            <SettingsAction
+              label={t("reloadSavedLabel")}
+              hint={t("reloadSavedHint")}
+              actionLabel={t("reloadButton")}
+              disabled={settings.saving}
+              onPress={() => void settings.reload()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+        {settings.saveError ? (
+          <SaveErrorBanner
+            theme={props.theme}
+            layout={props.layout}
+            locale={locale}
+            title={t("resetErrorTitle")}
+            error={settings.saveError}
+            reloadLabel={t("reloadButton")}
             disabled={settings.saving}
-            onPress={() => void handleResetDefaults()}
+            onReload={() => void settings.reload()}
           />
-          <SettingsAction
-            label={t("reloadSavedLabel")}
-            hint={t("reloadSavedHint")}
-            actionLabel={t("reloadButton")}
-            disabled={settings.saving}
-            onPress={() => void settings.reload()}
-          />
-        </SettingsCard>
-      </SettingsSection>
-      {settings.saveError ? (
-        <SaveErrorBanner
-          theme={props.theme}
-          layout={props.layout}
-          locale={locale}
-          title={t("resetErrorTitle")}
-          error={settings.saveError}
-          reloadLabel={t("reloadButton")}
-          disabled={settings.saving}
-          onReload={() => void settings.reload()}
-        />
-      ) : null}
-    </View>
-  );
-}
-
-function StallRecoverySection({ settings, ...props }: StallRecoverySectionProps) {
-  const { t } = useTranslation(messages);
-  if (settings.status !== "ready") {
-    return <RecoveryStatus {...props} settings={settings} title={t("sectionTitle")} />;
+        ) : null}
+      </View>
+    );
   }
 
   return (
@@ -654,102 +613,6 @@ function StallRecoverySection({ settings, ...props }: StallRecoverySectionProps)
       save={settings.save}
       reload={settings.reload}
     />
-  );
-}
-
-function CrashRecoverySection({ settings, ...props }: PluginSurfaceProps & { settings: CrashState }) {
-  const { t } = useTranslation(messages);
-  if (settings.status !== "ready") {
-    return <RecoveryStatus {...props} settings={settings} title={t("crashSectionTitle")} />;
-  }
-  return <CrashRecoveryReadyView {...props} settings={settings} />;
-}
-
-function CrashRecoveryReadyView({ settings, theme, layout }: PluginSurfaceProps & {
-  settings: Extract<CrashState, { status: "ready" }>;
-}) {
-  const { t, locale } = useTranslation(messages);
-  const toast = useToast();
-  const { values, revision, saving, saveError } = settings;
-  const input = useRef<SettingsInputHandle>(null);
-  // An untouched field follows live host updates. Keep the first edit's revision
-  // until a successful write, explicit reload or switch back to the saved value.
-  const [draft, setDraft] = useState<{ text: string; draftRevision: string } | null>(null);
-  const saved = String(values.maxReconnects);
-  useEffect(() => {
-    if (!values.enabled || draft?.text === saved) setDraft(null);
-    if (!draft) input.current?.replaceText(saved);
-  }, [draft, saved, values.enabled]);
-
-  const parsed = parseMaxReconnects(draft?.text ?? saved);
-  const error = parsed.ok ? null : parsed.reason === "required" ? t("errRequired")
-    : parsed.reason === "integer" ? t("errInteger")
-    : t("errRange", { min: MAX_RECONNECTS_MIN, max: MAX_RECONNECTS_MAX });
-  const canSave = !saving && parsed.ok && parsed.value !== values.maxReconnects;
-  const defaultLimit = CRASH_RECOVERY_DEFAULTS.maxReconnects;
-  const isDefault = !draft && values.maxReconnects === defaultLimit;
-  const styles = useRecoveryStyles({ theme, layout }, canSave, saving, isDefault);
-
-  const toggle = async (enabled: boolean) => {
-    if (await settings.save({ ...values, enabled }, revision)) {
-      toast.show(enabled ? t("crashEnabledToast") : t("crashDisabledToast"), { variant: "success" });
-    }
-  };
-  const save = async (reset: boolean) => {
-    let maxReconnects: number = defaultLimit;
-    let base = revision;
-    if (!reset) {
-      if (!draft || !parsed.ok || !canSave) return;
-      maxReconnects = parsed.value;
-      base = draft.draftRevision;
-    }
-    if (await settings.save({ ...values, maxReconnects }, base)) {
-      setDraft(null);
-      toast.show(reset ? t("crashResetToast") : t("crashSavedToast"), { variant: reset ? "info" : "success" });
-    }
-  };
-  return (
-    <View style={styles.root}>
-      <SettingsSection title={t("crashSectionTitle")}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={t("crashEnableLabel")}
-            hint={t("crashEnableHint")}
-            value={values.enabled}
-            disabled={saving}
-            onValueChange={toggle}
-          />
-          {values.enabled ? (
-            <SettingsInput
-              ref={input}
-              label={t("crashLimitLabel")}
-              hint={t("crashLimitHint", { min: MAX_RECONNECTS_MIN, max: MAX_RECONNECTS_MAX, defaultValue: defaultLimit })}
-              initialValue={saved}
-              placeholder={String(defaultLimit)}
-              error={error}
-              disabled={saving}
-              onChangeText={text => setDraft(prev => ({ text, draftRevision: prev?.draftRevision ?? revision }))}
-            />
-          ) : null}
-          {values.enabled ? (
-            <SettingsRow label={t("actionsLabel")} hint={t("crashActionsHint")}>
-              <RecoveryButtons
-                styles={styles} canSave={canSave} saving={saving} isDefault={isDefault}
-                resetLabel={t("crashResetButton")} onSave={() => save(false)} onReset={() => save(true)}
-              />
-            </SettingsRow>
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-      {saveError ? (
-        <SaveErrorBanner
-          theme={theme} layout={layout} locale={locale}
-          title={t("saveErrorTitle")} error={saveError} reloadLabel={t("reloadButton")}
-          disabled={saving} onReload={async () => { await settings.reload(); setDraft(null); }}
-        />
-      ) : null}
-      <Text accessibilityLanguage={locale} style={styles.footerText}>{t("crashFooterNote")}</Text>
-    </View>
   );
 }
 
@@ -1177,14 +1040,12 @@ function LocalActivitySection({ theme, layout, settings }: LocalActivitySectionP
 export function PluginSettingsScreen(props: PluginSurfaceProps) {
   const usageSettings = useSettings(usageQuotaSettings);
   const recoverySettings = useSettings(stallRecoverySettings);
-  const crashSettings = useSettings(crashRecoverySettings);
   const mcpProxySettings = useSettings(mcpLazyProxySettings);
   const activitySettings = useSettings(localActivitySettings);
 
   if (
     usageSettings.status === "loading" &&
     recoverySettings.status === "loading" &&
-    crashSettings.status === "loading" &&
     mcpProxySettings.status === "loading" &&
     activitySettings.status === "loading"
   ) {
@@ -1195,7 +1056,6 @@ export function PluginSettingsScreen(props: PluginSurfaceProps) {
     <View style={{ gap: props.layout.compact ? 16 : 24 }}>
       <UsageQuotaSection {...props} settings={usageSettings} />
       <StallRecoverySection {...props} settings={recoverySettings} />
-      <CrashRecoverySection {...props} settings={crashSettings} />
       <McpProxySection {...props} settings={mcpProxySettings} />
       <LocalActivitySection {...props} settings={activitySettings} />
     </View>

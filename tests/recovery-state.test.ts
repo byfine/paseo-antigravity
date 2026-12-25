@@ -55,29 +55,6 @@ function setup(t: test.TestContext, options: RecoveryOptions = {backoffBaseMs: 0
       pending = state.pending ?? pending; reject = state.reject ?? reject;
     }};
 }
-for (const terminal of ["turn", "session.closed", "session.runtime_failed"] as const) {
-  test(`SSE turn ownership outlives failed steer until ${terminal}`, async t => {
-    const h = setup(t);
-    h.start();
-    h.ack(h.stall());
-    h.end();
-    await sleep(10);
-    h.bindContinuation("continuation");
-    h.recovery.userInput({ type: "session.prompt", sessionId: "s",
-      prompt: { clientMessageId: "steer", delivery: "steer", input: { type: "message", content: [] } } });
-    h.recovery.event({ type: "session.prompt_result", sessionId: "s", clientMessageId: "steer",
-      result: { type: "failed", error: { message: "rejected" } } });
-    h.end("cancelled", "other");
-    assert.equal(h.recovery.busy("s", "continuation"), true);
-    assert.equal(h.recovery.busy("s", "other"), false);
-    assert.equal(h.recovery.busy("other", "continuation"), false);
-    if (terminal === "turn") h.end("end_turn", "continuation");
-    else if (terminal === "session.closed") h.recovery.event({ type: terminal, sessionId: "s" });
-    else h.recovery.event({ type: terminal, sessionId: "s", error: { message: "exit" } });
-    assert.equal(h.recovery.busy("s", "continuation"), false);
-  });
-}
-
 test("defaults are max 3 continuations and 2000ms base backoff; invalid options rejected", () => {
   assert.equal(recoveryDefaults.maxContinuations, 3);
   assert.equal(recoveryDefaults.backoffBaseMs, 2_000);

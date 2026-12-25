@@ -4,7 +4,6 @@ import { StringDecoder } from "node:string_decoder";
 import type { AcpStream, AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { Watch, defaults, type Limits, type StallWatchConfig } from "./watch";
-import { crashEligibility, recordEvidence, type FailureEvidence, type FailureState, type WatchCrashSnapshot } from "./crash-safety";
 import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
 import { NativeToolCards } from "./subagent-definitions";
@@ -37,8 +36,6 @@ export interface OwnedTransport {
   pid: number | undefined;
   watch: Watch;
   readonly usable: boolean;
-  readonly cleanupFailed: boolean;
-  crashEligibility(): ReturnType<typeof crashEligibility>;
   canWireSteer(nativeSessionId?: string): boolean;
   steerPrompt(
     nativeSessionId: string,
@@ -46,16 +43,13 @@ export interface OwnedTransport {
     options?: { timeoutMs?: number },
   ): Promise<WireSteerResult>;
 }
-class FrameFailure extends Error {
-  constructor(readonly kind: "auth" | "watchdog", message: string) { super(message); }
-}
 const MAX_FRAME = 16 * 1024 * 1024;
 function parse(line: string): AcpStreamMessage {
   if (
     line.startsWith("Open the following link to authenticate") ||
     line.startsWith("https://accounts.google.com/")
   )
-    throw new FrameFailure("auth",
+    throw new Error(
       "Official CLI requires sign-in. Sign in with agy in a terminal on this host; the plugin does not collect authorization codes.",
     );
   let v: unknown;
@@ -153,21 +147,12 @@ export function createTransport(
     finish = r;
   });
   let controller: ReadableStreamDefaultController<AcpStreamMessage>;
-  let closed = false, intentionalClose = false, cleanupFailed = false;
-  let closing: Promise<void> | undefined;
-  let failure: FailureState = {};
-  let atFailure: WatchCrashSnapshot | undefined, drained: WatchCrashSnapshot | undefined;
-  const snapshot = () => {
-    const native = watch.turn?.nativeSessionId;
-    return watch.crashSnapshot(!!native && wireSteer.hasPendingSteer(native));
-  };
+  let closed = false,
+    closing: Promise<void> | undefined,
+    failure: string | undefined;
   let rejectPendingWrite: (() => void) | undefined;
   let groupClosing: Promise<string | undefined> | undefined;
-  const stopOwned = () => {
-    // A child terminated by our own cleanup is not an observed spontaneous exit.
-    if (!exitInfo) failure = { ...failure, vetoed: true };
-    return groupClosing ??= stopProcessGroup(child.pid, undefined, () => treeExited);
-  };
+  const stopOwned = () => (groupClosing ??= stopProcessGroup(child.pid, undefined, () => treeExited));
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   let exitInfo:
     | { code: number | null; signal: NodeJS.Signals | null }
@@ -179,16 +164,13 @@ export function createTransport(
   let ending: Promise<void> | undefined;
   const decoder = new StringDecoder("utf8");
   let buffer = "";
-  const recordFailure = (evidence: FailureEvidence, message: string) => {
-    if (evidence.kind === "cleanup") cleanupFailed = true;
-    const first = !failure.failureMessage;
-    failure = recordEvidence(failure, evidence, message);
-    if (first) {
-      atFailure = drained ?? snapshot();
+  const recordFailure = (message: string) => {
+    if (!failure) {
+      failure = message;
       onFailure(message);
     }
   };
-  const shutdown = (): Promise<void> =>
+  const close = (): Promise<void> =>
     (closing ??= (async () => {
       if (!closed) {
         closed = true;
@@ -200,7 +182,7 @@ export function createTransport(
       }
       releaseBoundary?.();
       promptSanitizer.clear();
-      wireSteer.close(failure.failureMessage);
+      wireSteer.close(failure);
       toolResults.clear();
       nativeCards.clear();
       metaToolCalls.clear();
@@ -214,7 +196,7 @@ export function createTransport(
       try {
         const error = await stopOwned();
         if (error) {
-          recordFailure({ kind: "cleanup" }, error);
+          recordFailure(error);
           hint(error);
         }
       } finally {
@@ -224,23 +206,13 @@ export function createTransport(
         sentinel?.destroy();
       }
     })().finally(finish));
-  const close = () => {
-    if (!closed && !exitInfo) intentionalClose = true;
-    return shutdown();
-  };
-  const fail = (evidence: FailureEvidence, message: string) => {
-    if (closed) {
-      if (failure.failureMessage) recordFailure(evidence, message);
-      return;
-    }
-    recordFailure(evidence, message);
+  const fail = (message: string) => {
+    if (closed) return;
+    recordFailure(message);
     closed = true;
     controller.error(new Error(message));
-    void shutdown();
+    void close();
   };
-  const frameFailure = (error: unknown, fallback: string) =>
-    fail({ kind: error instanceof FrameFailure ? error.kind : "protocol" },
-      error instanceof Error ? error.message : fallback);
   const applyInbound = (step: WireSteerInbound, now: number) => {
     if (step.retain) {
       const { sessionId, predecessorId, wireId } = step.retain;
@@ -266,7 +238,7 @@ export function createTransport(
     // A late response must not clear an expired Stop between watchdog ticks.
     if (wireSteer.trackingSteer) {
       const failure = watch.cancelFailure(now) ?? wireSteer.check(now);
-      if (failure) throw new FrameFailure("watchdog", failure);
+      if (failure) throw new Error(failure);
     }
     applyInbound(wireSteer.inbound(frame, now), now);
   };
@@ -310,14 +282,13 @@ export function createTransport(
           : typeof exitInfo?.code === "number"
             ? ` (exit code ${exitInfo.code})`
             : "";
-        drained = snapshot();
-        recordFailure({ kind: "exit" },
+        recordFailure(
           `Antigravity CLI closed output or exited${detail}. Refresh the session to continue; the message was not resent.`,
         );
-        // shutdown() preserves queued replies; error() would discard them.
-        void shutdown();
+        // close() preserves queued replies; error() would discard them.
+        void close();
       } catch (e) {
-        frameFailure(e, "ACP trailing frame error.");
+        fail(e instanceof Error ? e.message : "ACP trailing frame error.");
       }
     })());
   const drainThenClose = () => {
@@ -327,9 +298,9 @@ export function createTransport(
       exitTimer = setTimeout(() => {
         void stopOwned().then((error) => {
           if (error) {
-            recordFailure({ kind: "cleanup" }, error);
+            recordFailure(error);
             hint(error);
-            void shutdown();
+            void close();
           }
         });
       }, 1000);
@@ -353,9 +324,9 @@ export function createTransport(
     const now = clock();
     const result = watch.check(now);
     const deadlineFailure = result.failure ?? wireSteer.check(now);
-    if (deadlineFailure) fail({ kind: "watchdog" }, deadlineFailure);
-    else if (result.stall && !closed && !failure.failureMessage && !ending) onStall(result.stall);
-    else if (result.blockedTurn && !closed && !failure.failureMessage && !ending && !exitInfo && !treeExited)
+    if (deadlineFailure) fail(deadlineFailure);
+    else if (result.stall && !closed && !failure && !ending) onStall(result.stall);
+    else if (result.blockedTurn && !closed && !failure && !ending && !exitInfo && !treeExited)
       onBlockedTurn(result.blockedTurn);
   }, interval);
   timer.unref();
@@ -412,16 +383,15 @@ export function createTransport(
     }),
     writable: new WritableStream<AcpStreamMessage>({
       write(frame) {
-        if (closed) throw new Error(failure.failureMessage ?? "Antigravity connection is closed.");
+        if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
         const outbound = promptSanitizer.sanitizeOutbound(frame);
         loadBoundary.outgoing(outbound);
         const conflict = wireSteer.observeOutbound(outbound);
         if (conflict) {
-          fail({ kind: "protocol" }, conflict);
+          fail(conflict);
           throw new Error(conflict);
         }
-        const approvalWritten = "method" in outbound ? undefined : watch.beginApprovalResponse(outbound);
-        if ("method" in outbound) watch.observe("out", outbound, Date.now());
+        watch.observe("out", outbound, Date.now());
         const seq = watch.activity.writeStart("method" in outbound ? outbound.method : undefined, Date.now());
         const cancelWritten = "method" in outbound && outbound.method === "session/cancel" &&
           "params" in outbound && outbound.params && typeof outbound.params === "object" &&
@@ -436,11 +406,8 @@ export function createTransport(
             watch.activity.writeEnd(seq, !error, Date.now());
             // A successful local write is not a CLI acknowledgement, but prevents
             // a premature SDK request.completed from hiding a blocked write queue.
-            if (!error && !closed) {
-              cancelWritten?.();
-              approvalWritten?.(Date.now());
-            }
-            if (error) reject(new Error(failure.failureMessage ?? "Antigravity connection is closed."));
+            if (!error && !closed) cancelWritten?.();
+            if (error) reject(new Error(failure ?? "Antigravity connection is closed."));
             else resolve();
           };
           rejectPendingWrite = () => complete(new Error("closed"));
@@ -448,13 +415,13 @@ export function createTransport(
             stdin.write(JSON.stringify(outbound) + "\n", error => {
               if (settled) return;
               if (error && !closed) {
-                recordFailure({ kind: "pipe", source: "stdin" }, "Antigravity stdin pipe closed.");
+                recordFailure("Antigravity stdin pipe closed.");
                 drainThenClose();
               }
               complete(error);
             });
           } catch {
-            recordFailure({ kind: "pipe", source: "sync" }, "Failed to write to Antigravity stdin pipe.");
+            recordFailure("Failed to write to Antigravity stdin pipe.");
             drainThenClose();
             complete(new Error("write failed"));
           }
@@ -465,15 +432,15 @@ export function createTransport(
     }),
   };
   child.once("error", () =>
-    fail({ kind: "spawn" }, "Failed to start official agy; check Paseo's executable path."),
+    fail("Failed to start official agy; check Paseo's executable path."),
   );
   stdin.on("error", () => {
     if (!closed) {
-      recordFailure({ kind: "pipe", source: "stdin" }, "Antigravity stdin pipe closed.");
+      recordFailure("Antigravity stdin pipe closed.");
       drainThenClose();
     }
   });
-  stdout.on("error", () => fail({ kind: "pipe", source: "stdout" }, "Failed to read from Antigravity stdout pipe."));
+  stdout.on("error", () => fail("Failed to read from Antigravity stdout pipe."));
   stderr.resume();
   stdout.on("data", (chunk: Buffer) => {
     if (closed) return;
@@ -483,20 +450,20 @@ export function createTransport(
       if (controller.desiredSize !== null && controller.desiredSize <= 0)
         stdout.pause();
     } catch (e) {
-      frameFailure(e, "ACP protocol error.");
+      fail(e instanceof Error ? e.message : "ACP protocol error.");
     }
   });
   stdout.once("end", endOutput);
   child.once("exit", (code, signal) => {
     exitInfo = { code, signal };
     // The Windows helper reports what a direct spawn would have raised itself.
-    if (win && code === JOB_START_FAILED) fail({ kind: "spawn" }, "Failed to start official agy; check Paseo's executable path.");
-    if (win && code === JOB_SETUP_FAILED) fail({ kind: "spawn" }, "Could not create a Windows Job Object; the CLI process tree cannot be managed.");
+    if (win && code === JOB_START_FAILED) fail("Failed to start official agy; check Paseo's executable path.");
+    if (win && code === JOB_SETUP_FAILED) fail("Could not create a Windows Job Object; the CLI process tree cannot be managed.");
     exited();
     if (stdout.readableEnded) void endOutput();
     else drainThenClose();
   });
-  const usable = () => !closed && !failure.failureMessage && !ending && !exitInfo && !wireSteer.draining;
+  const usable = () => !closed && !failure && !ending && !exitInfo && !wireSteer.draining;
   const canWireSteerNow = (nativeSessionId?: string): boolean => {
     if (!usable()) return false;
     const target = nativeSessionId ?? watch.turn?.nativeSessionId;
@@ -525,10 +492,10 @@ export function createTransport(
     if (!started.ok) return Promise.resolve(started);
     try {
       stdin.write(JSON.stringify(started.frame) + "\n", (error) => {
-        if (error) fail({ kind: "pipe", source: "steer" }, "Antigravity stdin pipe closed.");
+        if (error) fail("Antigravity stdin pipe closed.");
       });
     } catch {
-      fail({ kind: "pipe", source: "steer" }, "Failed to write to Antigravity stdin pipe.");
+      fail("Failed to write to Antigravity stdin pipe.");
     }
     return started.promise;
   };
@@ -556,8 +523,6 @@ export function createTransport(
     pid: child.pid,
     watch,
     get usable() { return usable(); },
-    get cleanupFailed() { return cleanupFailed; },
-    crashEligibility: () => crashEligibility(failure, drained && exitInfo, intentionalClose, atFailure ?? snapshot(), drained),
     canWireSteer,
     steerPrompt,
   };

@@ -2,7 +2,7 @@
 
 ## 0.17.0 release: ACP crash auto-recovery (Issue #13)
 
-[Recovery policy and operator guidance](./docs/crash-recovery.md).
+Recovery policy and operator guidance: `docs/crash-recovery.md` at tag `v0.17.0`.
 
 - Local macOS, Node `24.18.0`, pnpm `10.33.2`: `pnpm check` passed server/client type checks, both offline coverage suites, source/runtime boundary checks, cycle and orphan checks, and bilingual manifest tests. `pnpm check:release` and `git diff --check` passed. All skips were Windows-only Job Object checks.
 

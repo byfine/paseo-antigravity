@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Removed
+
+- Remove ACP crash auto-recovery and session reconstruction. Existing `crash-recovery` settings are ignored. SSE stall recovery remains available.
+
 ## [0.17.0] - 2026-12-23
 
 ### Added

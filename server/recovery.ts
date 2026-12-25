@@ -46,8 +46,6 @@ export function continuationPrompt(stallMs: number) {
  */
 export class Recovery {
   private chains = new Map<string, Chain>();
-  // User input cancels the retry plan, not the running SDK continuation.
-  private continuationTurns = new Map<string, string>();
   private cancelRequests = new Map<string, { sessionId: string; chain: Chain }>();
   // Ownership survives user invalidation until the SDK settles the internal input.
   // Match actual submissions, never just a clientMessageId prefix.
@@ -92,12 +90,6 @@ export class Recovery {
     };
   }
 
-  busy(sessionId: string, turnId?: string) {
-    const chain = this.chains.get(sessionId);
-    const owner = this.continuationTurns.get(sessionId);
-    return !!(chain?.cancelId || chain?.attempts || chain?.timer) ||
-      (owner !== undefined && (turnId === undefined || owner === turnId));
-  }
   invalidate(sessionId: string) {
     const chain = this.chains.get(sessionId);
     clearTimeout(chain?.timer);
@@ -287,7 +279,6 @@ export class Recovery {
     if (!("sessionId" in event)) return false;
     const sessionId = event.sessionId;
     if (event.type === "session.closed" || event.type === "session.runtime_failed") {
-      this.continuationTurns.delete(sessionId);
       const chain = this.chains.get(sessionId);
       if (chain?.cancelId || chain?.attempts) this.abort(sessionId, chain);
       else this.invalidate(sessionId);
@@ -296,10 +287,8 @@ export class Recovery {
     const chain = this.chains.get(sessionId);
     const internalPrompt = event.type === "session.prompt_result" &&
       this.promptRequests.get(event.clientMessageId) === sessionId;
-    if (internalPrompt && event.type === "session.prompt_result") {
+    if (internalPrompt && event.type === "session.prompt_result")
       this.promptRequests.delete(event.clientMessageId);
-      if (event.result.type === "turn") this.continuationTurns.set(sessionId, event.result.turnId);
-    }
     if (event.type === "session.prompt_result" && chain?.messageId === event.clientMessageId) {
       if (event.result.type === "turn") chain.turnId = event.result.turnId;
       else if (event.result.type === "steer") {
@@ -312,8 +301,6 @@ export class Recovery {
     // before hiding the receipt, otherwise the started turn would lose its owner.
     if (internalPrompt) return true;
     if (event.type === "session.turn") {
-      if (event.state !== "started" && this.continuationTurns.get(sessionId) === event.turnId)
-        this.continuationTurns.delete(sessionId);
       if (event.state === "started") {
         if (!chain || chain.turnId !== event.turnId)
           this.ports.transport(sessionId)?.watch.suspendRecovery();
@@ -350,6 +337,5 @@ export class Recovery {
     for (const sessionId of this.chains.keys()) this.invalidate(sessionId);
     this.cancelRequests.clear();
     this.promptRequests.clear();
-    this.continuationTurns.clear();
   }
 }
