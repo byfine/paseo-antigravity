@@ -160,7 +160,7 @@ Background guards have two scopes. Ordinary non-daemon background `run_command`,
 
 Add as many entries as needed under `agents.providers` using `better-paseo-antigravity-<name>`. Start the name with a lowercase ASCII letter or digit and use only lowercase ASCII letters, digits and hyphens. No numbered slots are required. Reserve this prefix for this plugin. The main provider remains `better-paseo-antigravity`.
 
-At startup or plugin reload the server reads and parses `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) locally. Discovery uses only provider IDs, `enabled` and `extends`; it does not persist, log or transmit the file contents. Paseo still resolves commands and environments. If the file is missing, unreadable or invalid JSON, the plugin registers only its main provider.
+At startup or plugin reload the server reads and parses `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) locally. Discovery uses only provider IDs, `label`, `enabled` and `extends`; it does not persist, log or transmit the file contents. Paseo still resolves commands and environments. If the file is missing, unreadable or invalid JSON, the plugin registers only its main provider.
 
 Merge entries like these into your existing configuration (use your own absolute paths):
 
@@ -184,7 +184,7 @@ Merge entries like these into your existing configuration (use your own absolute
 }
 ```
 
-Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. A renamed ID is a new provider identity.
+Omit `extends`. The plugin skips entries with that field or `enabled: false`; `extends: "acp"` selects generic ACP without this plugin's hardening. Use `label` for the display name, `command` to replace the entire launch command, and `env` for wrapper/profile configuration. Finish active sessions, then run `paseo reload` followed by `paseo plugin reload better-paseo-antigravity` (use the installed plugin ID). Adding, removing or renaming entries requires plugin reload. After changing `label` for the main provider or a custom provider, run `paseo plugin reload` to update `sourceLabel` in the Usage view. A renamed ID is a new provider identity.
 
 All providers use the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, `usage-quota`, and `local-activity` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 

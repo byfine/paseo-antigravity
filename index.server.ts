@@ -13,7 +13,7 @@ import {
   createUsageSettingsStore,
 } from "./server/settings-store";
 import { provider } from "./server/provider";
-import { configuredProviderIds, CUSTOM_PREFIX } from "./server/provider-config";
+import { configuredProviders, CUSTOM_PREFIX, DEFAULT_PROVIDER_ID } from "./server/provider-config";
 import { SessionRegistry } from "./server/session-registry";
 import { createSwarmWatchHandler } from "./server/swarm-subscription";
 import { Usage } from "./server/usage";
@@ -39,15 +39,16 @@ export default function contribute(server: PluginServerContext) {
     );
   }
 
-  function register(id?: string) {
+  for (const [id, label] of configuredProviders()) {
+    const custom = id !== DEFAULT_PROVIDER_ID;
     const registration = provider({
+      id,
+      label: label ?? (custom ? `Better Paseo Antigravity (${id.slice(CUSTOM_PREFIX.length)})` : undefined),
       settingsStore,
       mcpProxyStore,
       localActivityStore,
       sessionRegistry,
-      ...(id && {
-        id,
-        label: `Better Paseo Antigravity (${id.slice(CUSTOM_PREFIX.length)})`,
+      ...(custom && {
         description: "Configured Antigravity CLI wrapper, ACP proxy or profile.",
         requiresConfiguration: true,
       }),
@@ -60,8 +61,6 @@ export default function contribute(server: PluginServerContext) {
     server.registerUsageSource(usage.registration(registration));
   }
 
-  register();
-  for (const id of configuredProviderIds()) register(id);
   return () => {
     for (const usage of usages) usage.dispose();
     sessionRegistry.clear();

@@ -630,6 +630,36 @@ for (const value of [
   });
 }
 
+test("out-of-range remaining fractions clamp per bucket without changing disabled usage", async () => {
+  const buckets = [
+    { id: "over", name: "Over", remaining_fraction: 1.0015 },
+    { id: "high", name: "High", remaining_fraction: 1.2 },
+    { id: "under", name: "Under", remaining_fraction: -0.0015 },
+    { id: "off", name: "Disabled", remaining_fraction: 1.2, disabled: true },
+    { id: "normal", name: "Normal", remaining_fraction: 0.75 },
+  ];
+  const groups = [{ name: "Gemini models", buckets }];
+  const result = await fetchCode(output({ status: "SUCCESS", command: { name: "usage", data: { groups } } }, 0));
+  assert.equal(result.status, "available");
+  assert.deepEqual(result.windows.map(w => [w.id, w.usedPct, w.tone]), [
+    ["over", 0, "ok"],
+    ["high", 0, "ok"],
+    ["under", 100, "danger"],
+    ["off", null, "default"],
+    ["normal", 25, "ok"],
+  ]);
+});
+
+test("non-numeric remaining fractions still reject the usage response", async () => {
+  const groups = [{ name: "Gemini models", buckets: [
+    { id: "bad", name: privateDetail, remaining_fraction: "0.75" },
+  ] }];
+  await rejectsSafely(
+    fetchCode(output({ status: "SUCCESS", command: { name: "usage", data: { groups } } }, 0)),
+    /^Antigravity usage returned invalid data\.$/,
+  );
+});
+
 test("model-only buckets coexist with weekly and disabled periods without inventing labels", async () => {
   const groups = [
     { name: "Gemini models", buckets: [

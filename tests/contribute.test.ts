@@ -86,12 +86,37 @@ test("startup only registers, subscribes to and reads the four current host sett
   }
 });
 
+test("provider and usage source labels follow the configuration on reload", (t) => {
+  const home = temporaryHome(t);
+  const main = "better-paseo-antigravity";
+  const custom = main + "-work";
+  for (const [mainLabel, customLabel, expected] of [
+    [" Personal ", " Work team ", ["Personal", "Work team"]],
+    ["  ", "", ["Better Paseo Antigravity", "Better Paseo Antigravity (work)"]],
+  ] as const) {
+    const providers = { [main]: { label: mainLabel }, [custom]: { label: customLabel } };
+    writeFileSync(join(home, "config.json"), JSON.stringify({ agents: { providers } }));
+    const providerLabels: string[] = [];
+    const usageLabels: string[] = [];
+    const cleanup = contribute({
+      registerSettings() {
+        return { subscribe: () => () => {}, read: async () => ({ status: "invalid" }) };
+      },
+      registerProvider({ label }: ProviderRegistration) { providerLabels.push(label); },
+      registerUsageSource({ label }: UsageSourceRegistration) { usageLabels.push(label); },
+    } as unknown as PluginServerContext);
+    cleanup();
+    assert.deepEqual(providerLabels, expected);
+    assert.deepEqual(usageLabels, expected);
+  }
+});
+
 test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
   const home = temporaryHome(t);
   const names = ["alpha", "build-bot", "demo-1", "lab", "qa", "research", "work-42"];
   const ids = names.map(name => "better-paseo-antigravity-" + name);
   writeFileSync(join(home, "config.json"), JSON.stringify({
-    agents: { providers: Object.fromEntries(ids.map(id => [id, { label: "Host override" }])) },
+    agents: { providers: Object.fromEntries(ids.map(id => [id, {}])) },
   }));
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];

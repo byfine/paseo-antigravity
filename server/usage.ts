@@ -43,7 +43,7 @@ const response = z.object({
                 id: z.string().min(1),
                 name: z.string(),
                 window: z.string().optional(),
-                remaining_fraction: z.number().min(0).max(1).nullish(),
+                remaining_fraction: z.number().nullish(),
                 reset_time: z.string().nullish(),
                 disabled: z.boolean().optional(),
               }),
@@ -595,7 +595,8 @@ export class Usage {
           const groupLabel = formatGroupLabel(group.name);
           return group.buckets.flatMap((bucket) => {
             if (!bucket.disabled && bucket.remaining_fraction == null) return [];
-            const used = bucket.disabled ? null : (1 - bucket.remaining_fraction!) * 100;
+            const remaining = Math.min(1, Math.max(0, bucket.remaining_fraction!));
+            const used = bucket.disabled ? null : (1 - remaining) * 100;
             const report = windowFromUsedPct({
               id: bucket.id,
               label: [
